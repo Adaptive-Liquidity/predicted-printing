@@ -17,8 +17,15 @@ from __future__ import annotations
 import gzip
 import json
 import sys
+import zlib
 from collections.abc import Iterator
 from pathlib import Path
+
+# A file being appended to can end mid-block, and a writer killed mid-write
+# leaves a torn member behind. Python surfaces those as three different
+# exceptions depending on where the damage lands, and all three mean the same
+# thing here: everything before this point is good, there is nothing after it.
+_TRUNCATION_ERRORS = (EOFError, zlib.error, OSError)
 
 
 def read_records(path: Path | str) -> Iterator[dict]:
@@ -31,7 +38,7 @@ def read_records(path: Path | str) -> Iterator[dict]:
         while True:
             try:
                 line = fh.readline()
-            except EOFError:
+            except _TRUNCATION_ERRORS:
                 # Writer still running, or was killed before closing.
                 return
             if not line:
@@ -63,8 +70,8 @@ def verify(root: Path | str) -> int:
                 if first is None:
                     first = stamp
                 last = stamp
-        except OSError as exc:
-            print(f"{path.name:32s} UNREADABLE  {exc}")
+        except Exception as exc:  # noqa: BLE001 - report, never abort the sweep
+            print(f"{path.name:32s} UNREADABLE  {type(exc).__name__}: {exc}")
             problems += 1
             continue
         total += count

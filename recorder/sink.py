@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -33,11 +34,18 @@ class JsonlSink:
     roll cannot interleave with a record.
     """
 
-    def __init__(self, root: Path, stream: str, rotate_secs: int = 3600) -> None:
+    def __init__(
+        self, root: Path, stream: str, rotate_secs: int = 3600, run_id: str | None = None
+    ) -> None:
         self.dir = Path(root) / stream
         self.dir.mkdir(parents=True, exist_ok=True)
         self.stream = stream
         self.rotate_secs = rotate_secs
+        # Each process run gets its own files. Appending across runs would put
+        # a fresh gzip member after one the previous run was killed mid-write,
+        # and a torn member makes every record *after* it unreadable -- so a
+        # restart could silently bury the data it was meant to preserve.
+        self.run_id = run_id or f"{os.getpid()}"
         self._lock = threading.Lock()
         self._fh: gzip.GzipFile | None = None
         self._slot: int | None = None
@@ -46,7 +54,7 @@ class JsonlSink:
         self.last_write: float | None = None
 
     def _path_for(self, epoch: float) -> Path:
-        return self.dir / f"{self.stream}-{_hour_stamp(epoch)}.jsonl.gz"
+        return self.dir / f"{self.stream}-{_hour_stamp(epoch)}-{self.run_id}.jsonl.gz"
 
     def _ensure_open(self, epoch: float) -> gzip.GzipFile:
         slot = int(epoch // self.rotate_secs)
