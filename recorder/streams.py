@@ -104,11 +104,14 @@ class StreamRecorder:
         if frame is None:
             await asyncio.sleep(2.0)
             return
-        # ping_interval/ping_timeout catch a half-open TCP connection; the
-        # watchdog below catches the case where the socket is fine but the
-        # server has stopped sending.
+        # The library's RFC6455 keepalive is disabled deliberately: the CLOB
+        # server does not answer protocol-level pings, so leaving it on tears
+        # the connection down every ~45s with "keepalive ping timeout" and
+        # refetches the whole book for nothing. Both venues want an
+        # application-level "PING" text frame instead (see _heartbeat), and a
+        # genuinely dead feed is caught by _watchdog.
         async with websockets.connect(
-            self.url, open_timeout=20, close_timeout=5, ping_interval=20, ping_timeout=20
+            self.url, open_timeout=20, close_timeout=5, ping_interval=None
         ) as ws:
             self.connects += 1
             self._backoff = config.BACKOFF_START
