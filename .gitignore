@@ -1,0 +1,23 @@
+# Strategy design and the research behind it. Kept local: this venue is
+# largely traded by other bots, and publishing which markets we target and how
+# we price them gives that away. The code is public; the edge is not.
+PLAN.md
+research/
+
+# Captured market data: large, append-only, and reproducible only by having
+# been there. Archived out-of-band, never committed.
+data/
+*.log
+
+# Secrets. Nothing in Phases 0-4 needs credentials; this guards Phase 5.
+.env
+.env.*
+*.key
+*.pem
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/

@@ -1,0 +1,8 @@
+# Phase 0 deliberately runs on the standard library plus one dependency, so the
+# recorder has as little as possible that can break while it is the only thing
+# standing between us and permanently lost market data.
+websockets>=12.0
+
+# Phase 1 (normalisation and modelling) will add pandas/pyarrow/numpy/scipy.
+# They are not listed here: the recorder must stay installable and runnable
+# without them.
