@@ -65,11 +65,13 @@ import numpy as np
 from backfill import binance
 from backfill.polymarket import DEFAULT_DATA_DIR, read_windows
 from model.calibration import (
+    PairedDiff,
     SettledWindow,
     Verdict,
     brier_score,
     compare,
     log_loss,
+    paired_brier_diff,
     reliability_curve,
     score_windows,
 )
@@ -410,7 +412,11 @@ def load_records(series: str, data_dir: Path) -> list[dict]:
         raise BridgeError(f"no backfill directory at {directory}")
     by_slug: dict[str, dict] = {}
     for path in sorted(directory.glob("windows-*.jsonl.gz")):
-        records, _ = read_windows(path)
+        # Index rather than tuple-unpack: `read_windows` reports recovery
+        # diagnostics alongside the records and has already grown a field once.
+        # Nothing here acts on them, so nothing here should break when it grows
+        # another.
+        records = read_windows(path)[0]
         for rec in records:
             slug = rec.get("event_slug")
             if slug:
@@ -504,7 +510,7 @@ def windows_for(bridged: Sequence[BridgedWindow], variant: Variant) -> list[Sett
 
 
 def staled(bridged: Sequence[BridgedWindow]) -> list[SettledWindow]:
-    """The same windows, but with the model's spot as stale as the book's quote.
+    """The same windows, but with the model held to the book's information vintage.
 
     This is the fairness control for the one artefact that could manufacture a
     model win out of nothing. `/prices-history` publishes a midpoint about once
@@ -514,26 +520,219 @@ def staled(bridged: Sequence[BridgedWindow]) -> list[SettledWindow]:
     a worse forecast -- so a model that is merely *fresher* than the book will
     beat it on Brier while having no better view of anything.
 
-    Here the model's spot at time `t` is replaced by the spot as of the last
-    instant the venue actually published a quote at or before `t`, so both
-    forecasters see the same vintage of information. Sigma is left at the
-    evaluation instant: it is an average over hundreds of seconds and barely
-    moves in sixty, so staling it too would change nothing while making the
-    control harder to read. If the model's margin survives this, it is not a
-    latency artefact; if it collapses, it never was an edge.
+    The handicap is applied by handing the window the venue's own publication
+    instants as its `as_of_times` grid. `score_windows` then makes the model's
+    entire forecast as of the last such instant: stale spot, stale volatility
+    history, stale TWAP progress **and a stale time to expiry**.
+
+    That last one is the part an earlier version of this control got wrong. It
+    staled the spot and left `tau` at the evaluation instant, which is not a
+    forecast any information set supports -- it is the right answer to no
+    question. Brier is strictly proper, so the mismatch alone raises expected
+    Brier and the control convicts a model that could be perfect. Measured on
+    the 5-minute series it moved the reported difference by roughly a thousandth
+    of a Brier point *against* the model, in a comparison whose whole margin is
+    a few thousandths. `simulate_freshness_baseline` re-derives that bias from
+    first principles on synthetic data and is the permanent guard against it
+    coming back.
     """
-    out: list[SettledWindow] = []
-    for b in bridged:
-        ts = b.window.timestamps
-        px = b.window.prices
-        q = b.quote_times
-        # Last published quote at or before each grid second.
-        qi = np.searchsorted(q, ts, side="right") - 1
-        as_of = np.where(qi >= 0, q[np.clip(qi, 0, q.size - 1)], ts)
-        # Spot as it stood at that instant.
-        si = np.clip(np.searchsorted(ts, as_of, side="right") - 1, 0, px.size - 1)
-        out.append(dataclasses.replace(b.window, prices=px[si]))
-    return out
+    return [
+        dataclasses.replace(b.window, as_of_times=b.quote_times)
+        for b in bridged
+    ]
+
+
+def _stale_price_array(ts: np.ndarray, px: np.ndarray, quote_times: np.ndarray) -> np.ndarray:
+    """The spot path as the book's publication schedule would have shown it.
+
+    Kept because `simulate_freshness_baseline` needs to reproduce the *defective*
+    control -- stale spot, fresh horizon -- in order to measure how much that
+    defect biased the answer. Nothing on the reporting path uses it.
+    """
+    qi = np.searchsorted(quote_times, ts, side="right") - 1
+    as_of = np.where(qi >= 0, quote_times[np.clip(qi, 0, quote_times.size - 1)], ts)
+    si = np.clip(np.searchsorted(ts, as_of, side="right") - 1, 0, px.size - 1)
+    return px[si]
+
+
+@dataclass(frozen=True)
+class FreshnessBaseline:
+    """What a *perfect* forecaster gains from being fresher than the benchmark.
+
+    This is the number the headline has to be compared against, and it is the
+    single most useful line in the report. A model scored against a benchmark
+    that publishes once a minute wins on Brier for free; the question is not
+    whether it wins but whether it wins by more than freshness alone is worth.
+    Simulate a forecaster that is *exactly right* -- it knows the true
+    conditional probability -- and hand it the same freshness advantage the real
+    model enjoys. The Brier gap it opens up is what the real model must clear
+    before any of its margin is attributable to forecasting.
+    """
+
+    n_windows: int
+    n_sims: int
+    mean_staleness: float
+    freshness: PairedDiff
+    """Perfect forecaster at the book's vintage vs the same forecaster fresh.
+
+    `diff > 0` means freshness alone is worth that much Brier.
+    """
+    construction_bias: PairedDiff
+    """The mis-built control (stale spot, fresh horizon) vs the correct one.
+
+    `diff > 0` means the mis-built control charged the model a penalty that no
+    forecaster, however good, could have avoided -- pure construction artefact.
+    This is a regression guard: if the defect is ever reintroduced, this number
+    moves away from the correct control by the same amount the reported result
+    does.
+    """
+    endgame_points: int
+    """Scored points at which the TWAP averaging window had begun elapsing."""
+
+
+def simulate_freshness_baseline(
+    bridged: Sequence[BridgedWindow],
+    sigma_by_window: dict[float, float],
+    n_sims: int = 8,
+    n_boot: int = 2000,
+    seed: int = 20260809,
+) -> FreshnessBaseline:
+    """Score a known-perfect forecaster at two information vintages.
+
+    The construction, and why each piece is what it is:
+
+    * **Synthetic outcomes.** The forecaster can only be *perfect* if the world
+      obeys the model's own assumptions, so the world is simulated: driftless
+      Brownian log price at the volatility actually estimated for that window,
+      settling by the venue's own rule. Against real outcomes the model is
+      merely a model, and staling it would measure its mis-specification mixed
+      in with the freshness effect -- which is the confound this exists to
+      remove.
+    * **The real staleness pattern.** Each synthetic window carries the real
+      window's publication instants, so the handicap distribution is the
+      measured one rather than a nominal "60 seconds".
+    * **Settlement on the average of log prices**, which is exactly the variable
+      `model/fair_value.py` models. The venue averages prices, not log prices;
+      that gap is real but it is second order (~1e-8 in probability) and
+      including it here would make the reference forecaster imperfect for a
+      reason having nothing to do with vintage.
+    * **The same `score_windows` the real run uses**, for the fresh and control
+      arms both. A reimplementation would be free to disagree with production
+      exactly where it matters.
+
+    Returns both the freshness baseline and, as a permanent regression guard,
+    what the discarded stale-spot/fresh-horizon control would have reported on
+    the same synthetic data.
+    """
+    if n_sims < 1:
+        raise ValueError(f"n_sims must be >= 1, got {n_sims}")
+
+    rng = np.random.default_rng(seed)
+    p_fresh: list[np.ndarray] = []
+    p_stale: list[np.ndarray] = []
+    p_buggy: list[np.ndarray] = []
+    outcomes: list[np.ndarray] = []
+    clusters: list[np.ndarray] = []
+    stale_seconds: list[np.ndarray] = []
+    endgame = 0
+
+    # score_windows takes one sigma for the whole batch, but each window has its
+    # own estimated volatility. The first timestamp of a window is t_open + 1s
+    # and is unique within a series, so it keys the lookup unambiguously.
+    def sigma_for(timestamps: np.ndarray, prices: np.ndarray) -> float:
+        return sigma_by_window[float(timestamps[0])]
+
+    for sim in range(n_sims):
+        fresh_windows: list[SettledWindow] = []
+        stale_windows: list[SettledWindow] = []
+        buggy_windows: list[SettledWindow] = []
+        for b in bridged:
+            ts = b.window.timestamps
+            sigma = sigma_by_window[float(ts[0])]
+            steps = np.diff(ts, prepend=ts[0] - 1.0)
+            shocks = rng.normal(0.0, sigma * np.sqrt(steps))
+            logp = math.log(b.open_price) + np.cumsum(shocks)
+            px = np.exp(logp)
+
+            w = b.twap_lookback_s
+            if w > 0.0:
+                settle_log = float(np.mean(logp[ts >= b.t_close - w]))
+            else:
+                settle_log = float(logp[-1])
+            outcome = 1 if settle_log >= math.log(b.open_price) else 0
+
+            mid = np.full(ts.size, 0.5)  # unused: both arms are the model
+            fresh_windows.append(
+                dataclasses.replace(b.window, prices=px, market_mid=mid, outcome=outcome)
+            )
+            stale_windows.append(
+                dataclasses.replace(
+                    b.window,
+                    prices=px,
+                    market_mid=mid,
+                    outcome=outcome,
+                    as_of_times=b.quote_times,
+                )
+            )
+            buggy_windows.append(
+                dataclasses.replace(
+                    b.window,
+                    prices=_stale_price_array(ts, px, b.quote_times),
+                    market_mid=mid,
+                    outcome=outcome,
+                )
+            )
+
+        fresh_pts = score_windows(fresh_windows, sigma=sigma_for, fractions=FRACTIONS)
+        stale_pts = score_windows(stale_windows, sigma=sigma_for, fractions=FRACTIONS)
+        buggy_pts = score_windows(buggy_windows, sigma=sigma_for, fractions=FRACTIONS)
+
+        p_fresh.append(np.array([pt.p_model for pt in fresh_pts]))
+        p_stale.append(np.array([pt.p_model for pt in stale_pts]))
+        p_buggy.append(np.array([pt.p_model for pt in buggy_pts]))
+        outcomes.append(np.array([pt.outcome for pt in fresh_pts], dtype=float))
+        clusters.append(np.array([pt.window_index for pt in fresh_pts]))
+        stale_seconds.append(np.array([pt.staleness for pt in stale_pts]))
+        if sim == 0:
+            endgame = sum(
+                1
+                for pt in stale_pts
+                if (spec := stale_windows[pt.window_index].spec).twap_lookback_s > 0.0
+                and spec.t_close - pt.as_of < spec.twap_lookback_s
+            )
+
+    # Resampling is clustered on the *real* window, so all n_sims replicates of
+    # one window move together: they share a volatility, a horizon and a
+    # publication schedule, and treating them as independent would understate
+    # the interval exactly the way point-level resampling does.
+    cluster = np.concatenate(clusters)
+    y = np.concatenate(outcomes)
+    freshness = paired_brier_diff(
+        np.concatenate(p_stale),
+        np.concatenate(p_fresh),
+        y,
+        cluster,
+        label="perfect forecaster: book vintage vs fresh",
+        n_boot=n_boot,
+        seed=1,
+    )
+    construction = paired_brier_diff(
+        np.concatenate(p_buggy),
+        np.concatenate(p_stale),
+        y,
+        cluster,
+        label="mis-built control (stale spot, fresh horizon) vs correct control",
+        n_boot=n_boot,
+        seed=2,
+    )
+    return FreshnessBaseline(
+        n_windows=len(bridged),
+        n_sims=n_sims,
+        mean_staleness=float(np.mean(np.concatenate(stale_seconds))),
+        freshness=freshness,
+        construction_bias=construction,
+        endgame_points=endgame,
+    )
 
 
 def evaluate(bridged: Sequence[BridgedWindow], variant: Variant, n_boot: int = 2000) -> tuple[Verdict, list]:
@@ -628,6 +827,12 @@ class TailBias:
     observed: float
     ci_low: float
     ci_high: float
+    draws: np.ndarray = field(default_factory=lambda: np.empty(0), repr=False)
+    """The bootstrap distribution, kept so a family-wise interval can be taken
+    from it later without re-running the resample."""
+    family_size: int = 1
+    ci_low_adj: float = float("nan")
+    ci_high_adj: float = float("nan")
 
     @property
     def bias(self) -> float:
@@ -635,7 +840,38 @@ class TailBias:
 
     @property
     def significant(self) -> bool:
+        """Excludes zero at a nominal 95%, **ignoring multiplicity.**
+
+        This is a screening flag, not a finding. Around twenty of these are
+        computed per series; at 95% each, one or two excluding zero is the
+        expected behaviour of a book with no bias at all. Use
+        `significant_adjusted` for anything that gets written down as a result.
+        """
         return self.ci_low > 0.0 or self.ci_high < 0.0
+
+    @property
+    def significant_adjusted(self) -> bool:
+        """Excludes zero at a family-wise 95% across all tail tests run."""
+        return self.ci_low_adj > 0.0 or self.ci_high_adj < 0.0
+
+    def apply_multiplicity(self, family_size: int, confidence: float = 0.95) -> None:
+        """Widen the interval to a Bonferroni family-wise level.
+
+        Bonferroni rather than anything sharper because the tests overlap
+        heavily -- `<10c` is a subset of `<25c`, and the by-fraction cells
+        partition the pooled ones -- which makes them positively dependent, and
+        under positive dependence Bonferroni is conservative in the safe
+        direction. Being conservative about our own findings is the point.
+        """
+        if family_size < 1:
+            raise ValueError(f"family_size must be >= 1, got {family_size}")
+        if self.draws.size == 0:
+            raise ValueError(f"{self.label}: no bootstrap draws retained to adjust")
+        self.family_size = family_size
+        alpha = (1.0 - confidence) / family_size
+        lo, hi = np.quantile(self.draws, [alpha / 2.0, 1.0 - alpha / 2.0])
+        self.ci_low_adj = float(lo)
+        self.ci_high_adj = float(hi)
 
 
 def tail_bias(
@@ -676,6 +912,7 @@ def tail_bias(
         observed=float(np.mean(y)),
         ci_low=ci_low,
         ci_high=ci_high,
+        draws=draws,
     )
 
 
@@ -776,44 +1013,88 @@ def _reliability_table(curve) -> list[str]:
 
 def _tail_findings(s: dict) -> list[str]:
     """Read the tail tables back out in words, from the numbers rather than from
-    what we expected them to say."""
+    what we expected them to say.
+
+    Two rules, both learned from this function getting it wrong. First, every
+    statement here has to range over *all* the regions actually tested: an
+    earlier version summarised "neither tail is decisive" by inspecting only
+    `<25c` and `>75c`, which let it print that sentence in the same list as a
+    significant `<10c` hit and contradict itself two lines apart. Second,
+    nothing is called a finding on the raw 95% flag: the family is around twenty
+    tests and the adjusted interval is the one that decides.
+    """
     out: list[str] = []
 
-    mkt = {t.label: t for t in s["tails"]["market"]}
-    mdl = {t.label: t for t in s["tails"]["model"]}
+    family = s["tail_family_size"]
+    mkt = s["tails"]["market"]
+    mdl = s["tails"]["model"]
 
-    hits = [t for t in s["tails"]["market"] if t.significant]
-    if not hits:
+    raw_hits = [t for t in mkt if t.significant]
+    adj_hits = [t for t in mkt if t.significant_adjusted]
+
+    if not raw_hits:
         out.append(
-            "**The book is not detectably biased in any price region.** No market tail test "
-            "excludes zero, so at this sample size there is no level-dependent edge to harvest."
+            "**The book is not detectably biased in any price region.** Not one of the "
+            f"{len(mkt)} market tail tests excludes zero even before adjusting for the "
+            f"{family} tests run in total, so at this sample size there is no level-dependent "
+            "edge to harvest."
         )
-    for t in hits:
+    for t in adj_hits:
         direction = "too expensive" if t.bias < 0 else "too cheap"
         out.append(
             f"**The book quotes {t.label} {direction}** by {abs(t.bias) * 100:.2f} cents "
-            f"({t.mean_quote:.4f} quoted vs {t.observed:.4f} realised, CI "
-            f"[{t.ci_low:+.4f}, {t.ci_high:+.4f}], {t.n_points} points in {t.n_windows} windows). "
-            "That is the classical favourite-longshot pattern and it is the direction that "
-            "favours *selling* cheap Up rather than buying it — but see the fee note below "
-            "before reading it as a trade."
+            f"({t.mean_quote:.4f} quoted vs {t.observed:.4f} realised, {t.n_points} points in "
+            f"{t.n_windows} windows). This survives the multiplicity adjustment: the "
+            f"family-wise interval over all {family} tail tests is "
+            f"[{t.ci_low_adj:+.4f}, {t.ci_high_adj:+.4f}] and still excludes zero. That is the "
+            "classical favourite-longshot pattern and it is the direction that favours "
+            "*selling* cheap Up rather than buying it — but see the fee note below before "
+            "reading it as a trade."
+        )
+    downgraded = [t for t in raw_hits if not t.significant_adjusted]
+    if downgraded:
+        parts = ", ".join(
+            f"{t.label} (bias {t.bias:+.4f}, nominal CI [{t.ci_low:+.4f}, {t.ci_high:+.4f}], "
+            f"family-wise [{t.ci_low_adj:+.4f}, {t.ci_high_adj:+.4f}])"
+            for t in downgraded
+        )
+        n = len(downgraded)
+        out.append(
+            f"**Not significant after adjustment: {parts}.** "
+            + ("This cell excluded" if n == 1 else "These cells excluded")
+            + " zero at a nominal 95% and "
+            + ("is" if n == 1 else "are")
+            + " the kind of hit an earlier version of this report quoted as a finding. "
+            f"{family} tail tests were run at 95%, so one or two nominal exclusions is what a "
+            "perfectly calibrated book looks like; "
+            + ("it touches" if n == 1 else "each touches")
+            + " the boundary and "
+            + ("does" if n == 1 else "none")
+            + " not survive a Bonferroni correction over the family. **Not evidence of a "
+            "tradable level bias.**"
         )
 
-    for label in ("deep longshots (<10c)", "longshots (<25c)"):
-        t = mdl.get(label)
-        if t is not None and t.significant and t.bias > 0:
-            out.append(
-                f"**The model's tails are too thin.** It quotes {label} at {t.mean_quote:.4f} "
-                f"where {t.observed:.4f} actually happen (bias {t.bias:+.4f}, CI "
-                f"[{t.ci_low:+.4f}, {t.ci_high:+.4f}]) — it is more confident than the book "
-                "that a longshot will not come in, and it is wrong about that. This is the "
-                "no-jumps, constant-sigma assumption in `model/fair_value.py` showing up "
-                "exactly where its docstring says it will, and it is a reason to distrust the "
-                "model's extreme quotes specifically."
-            )
-            break
+    model_hits = [t for t in mdl if t.significant_adjusted and t.bias > 0]
+    if model_hits:
+        t = max(model_hits, key=lambda t: t.bias)
+        out.append(
+            f"**The model's tails are too thin.** It quotes {t.label} at {t.mean_quote:.4f} "
+            f"where {t.observed:.4f} actually happen (bias {t.bias:+.4f}, family-wise CI "
+            f"[{t.ci_low_adj:+.4f}, {t.ci_high_adj:+.4f}]) — it is more confident than the book "
+            "that a longshot will not come in, and it is wrong about that. This one clears the "
+            "multiplicity bar comfortably, unlike the market-side cells. It is the no-jumps, "
+            "constant-sigma assumption in `model/fair_value.py` showing up exactly where its "
+            "docstring says it will, and it is a reason to distrust the model's extreme quotes "
+            "specifically."
+        )
 
     frac_hits = [
+        (frac, t)
+        for frac in sorted(s["tails_by_fraction"])
+        for t in s["tails_by_fraction"][frac]
+        if t.significant_adjusted
+    ]
+    frac_raw = [
         (frac, t)
         for frac in sorted(s["tails_by_fraction"])
         for t in s["tails_by_fraction"][frac]
@@ -821,22 +1102,121 @@ def _tail_findings(s: dict) -> list[str]:
     ]
     if frac_hits:
         where = ", ".join(f"{t.label} at {frac:.0%} elapsed" for frac, t in frac_hits)
-        out.append(f"**Bias concentrates in time**: the significant market cells are {where}.")
+        out.append(
+            f"**Bias concentrates in time**: after adjustment the surviving market cells are "
+            f"{where}."
+        )
+    elif frac_raw:
+        where = ", ".join(f"{t.label} at {frac:.0%} elapsed" for frac, t in frac_raw)
+        out.append(
+            "**No single time-to-expiry carries the bias.** The only cell excluding zero even "
+            f"nominally is {where}, and it does not survive the family-wise correction."
+        )
     else:
         out.append(
             "**No single time-to-expiry carries the bias**: split by evaluation fraction, no "
-            "market region excludes zero, so what pooled significance there is comes from "
-            "aggregating rather than from one part of the window."
+            "market region excludes zero even nominally."
         )
 
-    lo = mkt.get("longshots (<25c)")
-    hi = mkt.get("favourites (>75c)")
-    if lo is not None and hi is not None and not lo.significant and not hi.significant:
+    if not adj_hits:
         out.append(
-            "Neither tail is individually decisive, which is the honest summary: this book is "
-            "close to calibrated everywhere anyone would want to trade it."
+            "Taken together: **no region of the price scale shows a bias that survives the "
+            f"{family}-test correction**, which is the honest summary — this book is close to "
+            "calibrated everywhere anyone would want to trade it, and the cells that looked "
+            f"otherwise are what running {family} tests at 95% produces."
         )
     return out
+
+
+_BY_NAME = {v.name: v for v in VARIANTS}
+
+
+def _degeneracy_reason(a: str, b: str) -> tuple[bool, str]:
+    """Why two variants score alike, read off their parameters.
+
+    Returns `(structural, explanation)`. **Structural** means the two
+    configurations cannot differ much by construction -- one parameter is doing
+    nothing -- so the grid really is smaller than it looks. Otherwise the two
+    are genuinely different models that happened to land in the same place on
+    this sample, which is a fact about the sample and must not be counted as
+    grid degeneracy.
+
+    Derived rather than asserted. The claim this replaces was hardcoded prose
+    naming one specific pair and one specific mechanism; it was true for one
+    series and false for the other, and it would have survived any edit to the
+    grid unchanged.
+    """
+    va, vb = _BY_NAME.get(a), _BY_NAME.get(b)
+    if va is None or vb is None:
+        return False, "no parameter-level explanation is available"
+    if (
+        va.sigma_kind == vb.sigma_kind == "ewma"
+        and va.multiplier == vb.multiplier
+        and va.basis_sigma == vb.basis_sigma
+    ):
+        return True, (
+            "`ewma_sigma` with `lam = 0.97` has an effective memory of ~33 returns, so once the "
+            "lookback exceeds a few hundred seconds the seed term has decayed to almost nothing "
+            "and both lookbacks recurse over very nearly the same recent returns"
+        )
+    if (
+        va.sigma_kind == vb.sigma_kind
+        and va.lookback == vb.lookback
+        and va.multiplier == vb.multiplier
+    ):
+        big = max(va.basis_sigma, vb.basis_sigma)
+        return True, (
+            f"they differ only in `basis_sigma`, and the larger of the two ({big:g}) is added in "
+            "quadrature to a diffusion term far bigger than it over these horizons, so it moves "
+            "almost no probability"
+        )
+    return False, (
+        "these are genuinely different configurations that happen to score alike on this sample "
+        "— a coincidence in the data, not a redundancy in the grid, so it is reported but not "
+        "counted against the grid's size"
+    )
+
+
+def _grid_degeneracy(
+    is_rows: Sequence[tuple], tol: float = 1e-4
+) -> tuple[list[tuple[str, str, float, bool, str]], int]:
+    """Variant pairs whose in-sample Brier scores are indistinguishable.
+
+    `tol` is 1e-4 of Brier, more than an order of magnitude below the smallest
+    difference this report treats as meaningful, so a pair inside it is
+    contributing nothing to the search whether or not the two numbers happen to
+    print the same.
+
+    Returns the pairs -- each with its *delta*, whether the coincidence is
+    structural, and why -- and the effective grid size, which merges only the
+    structurally redundant ones. "Indistinguishable" and "identical" are
+    different claims and only one of them can be made from a tolerance test; an
+    earlier version of this report asserted the stronger one as hardcoded prose
+    and it was false on the 5-minute table by 1e-5.
+    """
+    pairs: list[tuple[str, str, float, bool, str]] = []
+    for i in range(len(is_rows)):
+        for j in range(i + 1, len(is_rows)):
+            delta = abs(is_rows[i][2].brier_model - is_rows[j][2].brier_model)
+            if delta < tol:
+                structural, why = _degeneracy_reason(is_rows[i][0], is_rows[j][0])
+                pairs.append((is_rows[i][0], is_rows[j][0], delta, structural, why))
+
+    # Merge structurally redundant variants into groups so that a chain of three
+    # counts as one configuration, not as two separate removals.
+    group: dict[str, str] = {name: name for name, *_ in ((r[0],) for r in is_rows)}
+
+    def find(x: str) -> str:
+        while group[x] != x:
+            group[x] = group[group[x]]
+            x = group[x]
+        return x
+
+    for a, b, _, structural, _why in pairs:
+        if structural and a in group and b in group:
+            group[find(a)] = find(b)
+    effective = len({find(name) for name in group})
+    return pairs, effective
 
 
 def build_report(ctx: dict) -> str:
@@ -845,7 +1225,15 @@ def build_report(ctx: dict) -> str:
 
     A("# Phase 1 calibration gate — results")
     A("")
-    A(f"Generated {datetime.now(UTC).strftime('%Y-%m-%d %H:%M UTC')} by `python3 -m analysis.run_calibration`.")
+    A(f"Generated {datetime.now(UTC).strftime('%Y-%m-%d %H:%M UTC')} by:")
+    A("")
+    A("```")
+    A(ctx["invocation"])
+    A("```")
+    A("")
+    A("Every number below is produced by that command. Nothing in this file is written by hand,")
+    A("including the prose: the findings sections read the numbers back out, so a claim that no")
+    A("longer matches the data cannot survive a re-run.")
     A("")
     A("**Question.** On real settled windows, does `model/fair_value.py` produce a better")
     A("probability of \"Up\" than the number already printed in the Polymarket order book?")
@@ -938,14 +1326,31 @@ def build_report(ctx: dict) -> str:
     A("winner — was then evaluated out-of-sample. That is 1 selection over 10 candidates, so")
     A("the in-sample winner's margin should be read as an upper bound inflated by selection.")
     A("")
-    A("Two caveats on that count, both against our own interest:")
+    A("Caveats on that count, all against our own interest:")
     A("")
-    A("- `V04` and `V05` return numerically identical scores. That is a property of the")
-    A("  estimator, not a bug: `ewma_sigma` with `lam = 0.97` has an effective memory of")
-    A("  ~33 returns, so once the lookback exceeds a few hundred seconds the seed term has")
-    A("  decayed to nothing and both lookbacks recurse over the same recent returns. The")
-    A("  effective grid is therefore 9 distinct configurations, not 10. The grid was left")
-    A("  as pre-registered rather than edited after the fact.")
+    for series, s in ctx["series"].items():
+        pairs, effective = _grid_degeneracy(s["is_rows"])
+        if not pairs:
+            A(f"- On `{series}` every pair of variants is separated by more than 1e-4 of Brier,")
+            A(f"  so all {len(VARIANTS)} configurations are doing distinguishable work.")
+            continue
+        A(f"- On `{series}` some of the grid is redundant. Pairs scoring within 1e-4 of Brier of")
+        A("  each other in sample — more than an order of magnitude below the differences this")
+        A("  report is trying to detect:")
+        for a, b, delta, structural, why in pairs:
+            kind = "redundant by construction" if structural else "coincidence"
+            if delta == 0.0:
+                A(f"  - `{a}` and `{b}` ({kind}): **numerically identical** — {why}.")
+            else:
+                A(f"  - `{a}` and `{b}` ({kind}): differ by {delta:.1e} — *not* zero, and the")
+                A(f"    report does not claim otherwise, but far below anything actionable. {why.capitalize()}.")
+        if effective < len(VARIANTS):
+            A(f"  Counting only the structurally redundant pairs, the search was over "
+              f"{effective} effective configurations rather than {len(VARIANTS)}.")
+        else:
+            A(f"  None of these is structural, so the grid remains {len(VARIANTS)} genuinely")
+            A("  distinct configurations; they simply landed close together on this sample.")
+        A("  The grid was left as pre-registered rather than edited after the fact.")
     A("- The pipeline was smoke-tested on a 250-window subset of a still-running backfill")
     A("  before the full run, and that test printed one held-out number. The grid was not")
     A("  changed in response to it, and the final split point and sample differ, but it is")
@@ -956,6 +1361,10 @@ def build_report(ctx: dict) -> str:
     A("  and is counted here rather than presented as free. It was specified and run after")
     A("  the held-out numbers were seen, prompted by the size of the raw gap; had it favoured")
     A("  the model it would have been much weaker evidence than it is now that it does not.")
+    A("- The perfect-forecaster baseline below is **not** a further look at the held-out")
+    A("  outcomes. It scores a simulated forecaster against simulated outcomes; the only")
+    A("  things it takes from the real data are each window's estimated volatility and the")
+    A("  venue's publication instants. No realised outcome enters it.")
     A("")
 
     for series, s in ctx["series"].items():
@@ -988,6 +1397,7 @@ def build_report(ctx: dict) -> str:
         A("")
         st = s["oos_stale"]
         pr = s["oos_primary"]
+        bl = s["baseline"]
         A(f"### `{series}` — fairness control: model handicapped to the book's own vintage")
         A("")
         A("`/prices-history` publishes a midpoint about once a minute, so at an evaluation")
@@ -995,33 +1405,57 @@ def build_report(ctx: dict) -> str:
         A(f"On a {s['nominal_secs'] // 60}-minute window that is up to "
           f"{6000.0 / s['nominal_secs']:.0f}% of the whole horizon, and a stale forecast of a")
         A("diffusing price is simply a worse forecast — so a model that is merely *fresher*")
-        A("than the book beats it on Brier without knowing anything more. This control feeds")
-        A("the model the spot as of the last instant the venue actually published a quote, so")
-        A("both forecasters see the same vintage. Held-out half only.")
+        A("than the book beats it on Brier without knowing anything more. This control moves")
+        A("the model's whole forecast back to the last instant the venue actually published a")
+        A("quote, so both forecasters see the same vintage. Held-out half only.")
+        A("")
+        A("**What \"same vintage\" has to mean.** The model's forecast is made *as of* the")
+        A("book's last publication: stale spot, stale volatility history, stale TWAP progress,")
+        A("and a time to expiry measured from that instant rather than from the evaluation")
+        A("instant. Staling the spot alone — which is what an earlier version of this control")
+        A("did — produces a forecast that is not the correct conditional probability under any")
+        A("information set at all. Brier is strictly proper, so that mismatch raises expected")
+        A("Brier on its own and the control convicts a model that could be *perfect*. The size")
+        A("of that construction artefact is measured directly below rather than argued about.")
+        A(f"Mean handicap actually applied: **{st.mean_staleness:.1f}s** per scored point.")
         A("")
         A("| model input | Brier model | Brier market | diff (mkt−model) | 95% CI | beats market? |")
         A("|---|---:|---:|---:|---|---|")
-        A(f"| 1s-fresh spot (headline) | {pr.brier_model:.5f} | {pr.brier_market:.5f} | "
+        A(f"| 1s-fresh spot and horizon (headline) | {pr.brier_model:.5f} | {pr.brier_market:.5f} | "
           f"{pr.brier_diff:+.5f} | [{pr.ci_low:+.5f}, {pr.ci_high:+.5f}] | "
           f"{'**yes**' if pr.beats_market else 'no'} |")
-        A(f"| staled to the book's vintage | {st.brier_model:.5f} | {st.brier_market:.5f} | "
+        A(f"| as-of the book's vintage (control) | {st.brier_model:.5f} | {st.brier_market:.5f} | "
           f"{st.brier_diff:+.5f} | [{st.ci_low:+.5f}, {st.ci_high:+.5f}] | "
           f"{'**yes**' if st.beats_market else 'no'} |")
+        lg = s["oos_stale_legacy"]
+        A(f"| _(discarded)_ stale spot, fresh horizon and sigma | {lg.brier_model:.5f} | "
+          f"{lg.brier_market:.5f} | {lg.brier_diff:+.5f} | "
+          f"[{lg.ci_low:+.5f}, {lg.ci_high:+.5f}] | {'**yes**' if lg.beats_market else 'no'} |")
+        A("")
+        A("The third row is the control this report used to run, kept so the correction is a")
+        A(f"number rather than an assertion: it moved the reported difference by "
+          f"{st.brier_diff - lg.brier_diff:+.5f}. Two effects are folded into that. Fixing the")
+        A("horizon *helps* the model — the simulated size of that piece is in the next section")
+        A("and it is a pure construction artefact. Moving the volatility estimate back to the")
+        A("as-of instant *hurts* it, and is not an artefact at all: a forecaster restricted to")
+        A("the book's vintage does not get to re-estimate sigma at the evaluation instant. Both")
+        A("belong in an as-of control; only the first was ever a bug.")
         A("")
         if pr.brier_diff > 0 and st.brier_diff < 0:
             A(f"Staling the model does not merely erase its margin, it **reverses** it: "
               f"{pr.brier_diff:+.5f} → {st.brier_diff:+.5f}"
               + (
-                  f", with a 95% CI of [{st.ci_low:+.5f}, {st.ci_high:+.5f}] that lies entirely "
-                  "below zero. On equal-vintage information the book is a significantly better "
-                  "forecaster than the model."
+                  f", with a 95% CI of [{st.ci_low:+.5f}, {st.ci_high:+.5f}] that lies below "
+                  f"zero — though {st.p_above_zero:.1%} of bootstrap resamples still put the "
+                  "model at or above the book, so read the direction as established and the "
+                  "magnitude as loosely pinned."
                   if st.ci_high < 0
                   else ", though the interval still includes zero."
               ))
             A("")
-            A("This is the single most important number in this report. The headline row is not")
-            A("a measurement of forecasting skill — it is mostly a measurement of the 1-minute")
-            A("publication interval of the endpoint the benchmark was read from.")
+            A("The headline row is not a measurement of forecasting skill. It is substantially a")
+            A("measurement of the 1-minute publication interval of the endpoint the benchmark was")
+            A("read from — which is exactly what the next section quantifies.")
             A("")
         elif pr.brier_diff > 0:
             share = (pr.brier_diff - st.brier_diff) / pr.brier_diff
@@ -1033,6 +1467,78 @@ def build_report(ctx: dict) -> str:
                   else "The margin is therefore not mainly a freshness artefact — though it is "
                        "still not significant on its own terms."
               ))
+            A("")
+
+        # ---- freshness-only baseline
+        fr = bl.freshness
+        cb = bl.construction_bias
+        excess = s["excess_over_perfect"]
+        A(f"### `{series}` — what freshness alone is worth: the perfect-forecaster baseline")
+        A("")
+        A("The control above answers \"does the margin survive equalising the vintage?\". It does")
+        A("not answer the more useful question: **how big would the margin be if the model were")
+        A("perfect and the only thing it had going for it was freshness?** Until that number")
+        A("exists, a positive headline has nothing to be compared against.")
+        A("")
+        A("So it is simulated. A driftless Brownian world is generated at each held-out window's")
+        A("own estimated volatility, settling by the venue's own rule, and a forecaster that")
+        A("knows the true conditional probability exactly is scored twice on it: once with the")
+        A("evaluation instant's information, once restricted to that window's real publication")
+        A("instants. The forecaster is identical in both arms, so the gap between them is")
+        A("vintage and nothing else. No realised outcome is used.")
+        A("")
+        A("**What this baseline assumes, and where it could be wrong.** The simulated world obeys")
+        A("`model/fair_value.py`'s own assumptions — driftless, constant sigma over the window,")
+        A("no jumps — because that is the only way to have a forecaster that is provably perfect.")
+        A("Real BTC has fatter tails than that, and a jump inside the staleness gap is worth more")
+        A("to a fresh forecaster than a diffusion of the same variance would be. So this number")
+        A("is more likely to *understate* what freshness is worth than to overstate it, which")
+        A("means the model's shortfall against it is if anything a lower bound. It is not a")
+        A("measurement of the real freshness premium; it is a like-for-like reference point.")
+        A("")
+        A(f"{bl.n_sims} replicates × {bl.n_windows} held-out windows "
+          f"({fr.n_points} simulated points), mean handicap {bl.mean_staleness:.1f}s.")
+        A("")
+        A("| quantity | value | 95% CI |")
+        A("|---|---:|---|")
+        A(f"| **Freshness alone, perfect forecaster** (Brier gain from being fresh) | "
+          f"{fr.diff:+.5f} | [{fr.ci_low:+.5f}, {fr.ci_high:+.5f}] |")
+        A(f"| Observed headline gap (model vs book, held out) | {pr.brier_diff:+.5f} | "
+          f"[{pr.ci_low:+.5f}, {pr.ci_high:+.5f}] |")
+        A(f"| **Model minus perfect forecaster** | {excess:+.5f} | — |")
+        A("")
+        if excess < 0:
+            A(f"**The model's headline gap is {abs(excess):.5f} Brier *smaller* than freshness")
+            A("alone would have bought a perfect forecaster.** Read that way the headline is not")
+            A("a positive result at all: handed a free information advantage worth")
+            A(f"{fr.diff:+.5f}, the model converted only {pr.brier_diff:+.5f} of it. Everything")
+            A("it added on top of seeing a newer price was negative. This is the framing to")
+            A("quote — the raw difference against the book measures the publication schedule of")
+            A("`/prices-history` far more than it measures `model/fair_value.py`.")
+        else:
+            A(f"The model's headline gap exceeds the freshness-only baseline by {excess:+.5f},")
+            A("so there is something in it beyond vintage. That is the first evidence in this")
+            A("report that would survive the freshness objection, and it should be re-tested on")
+            A("the recorder's 1-second book capture before anything is built on it.")
+        A("")
+        A("The same simulation re-derives the construction artefact described above. Scoring the")
+        A("perfect forecaster through the discarded stale-spot/fresh-horizon control instead of")
+        A(f"the correct as-of one inflates its Brier by {cb.diff:+.5f} "
+          f"(CI [{cb.ci_low:+.5f}, {cb.ci_high:+.5f}]) — a penalty applied to a forecaster that")
+        A("is by construction incapable of doing better. That much of the old control's answer")
+        A("was pure artefact. On the real data the discarded row moved by")
+        A(f"{st.brier_diff - s['oos_stale_legacy'].brier_diff:+.5f} in total, the remainder being")
+        A("the volatility estimate correctly moving back with everything else — which the")
+        A("simulation cannot see, because it hands the forecaster the true sigma. This check is")
+        A("permanent: if the horizon defect is reintroduced, this row moves and the control row")
+        A("moves with it.")
+        A("")
+        if bl.endgame_points == 0:
+            A("One thing the simulation makes plain: at evaluation fractions "
+              f"{list(FRACTIONS)} the time remaining always exceeds the TWAP lookback, so the")
+            A("endgame blend in `model/fair_value.py` — the branch most likely to hold an edge —")
+            A("is **never exercised anywhere in this report**. `w > 0` changes only the variance")
+            A("horizon. Nothing here tests the part of the model built for the last seconds.")
             A("")
         if s["regime_rows"]:
             A(f"### `{series}` — by settlement regime (primary variant, full sample)")
@@ -1089,24 +1595,33 @@ def build_report(ctx: dict) -> str:
         A("resamples whole windows. Negative bias means the book quoted Up **too expensive** in")
         A("that region.")
         A("")
-        A("| forecaster | region | points | windows | mean quote | realised | bias | 95% CI | biased? |")
-        A("|---|---|---:|---:|---:|---:|---:|---|---|")
+        A(f"**{s['tail_family_size']} tail tests are run per series** (four price regions × "
+          "market and model, plus the four regions inside each evaluation fraction). At a "
+          "nominal 95% each, one or two of them excluding zero is what a perfectly calibrated "
+          "book looks like. Both intervals are therefore shown: the nominal one, and a "
+          f"Bonferroni family-wise interval over all {s['tail_family_size']}. **Only the "
+          "adjusted column is quoted as a finding.**")
+        A("")
+        A("| forecaster | region | points | windows | mean quote | realised | bias | nominal 95% CI | family-wise CI | biased? |")
+        A("|---|---|---:|---:|---:|---:|---:|---|---|---|")
         for which in ("market", "model"):
             for t in s["tails"][which]:
                 A(f"| {which} | {t.label} | {t.n_points} | {t.n_windows} | {t.mean_quote:.4f} | "
                   f"{t.observed:.4f} | {t.bias:+.4f} | [{t.ci_low:+.4f}, {t.ci_high:+.4f}] | "
-                  f"{'**yes**' if t.significant else 'no'} |")
+                  f"[{t.ci_low_adj:+.4f}, {t.ci_high_adj:+.4f}] | "
+                  f"{'**yes**' if t.significant_adjusted else ('nominal only' if t.significant else 'no')} |")
         A("")
         A("**Does the bias concentrate at a particular time to expiry?** The same regions, "
           "market midpoint only, split by how much of the window had elapsed:")
         A("")
-        A("| fraction elapsed | region | points | mean quote | realised | bias | 95% CI | biased? |")
-        A("|---|---|---:|---:|---:|---:|---|---|")
+        A("| fraction elapsed | region | points | mean quote | realised | bias | nominal 95% CI | family-wise CI | biased? |")
+        A("|---|---|---:|---:|---:|---:|---|---|---|")
         for frac in sorted(s["tails_by_fraction"]):
             for t in s["tails_by_fraction"][frac]:
                 A(f"| {frac:.1f} | {t.label} | {t.n_points} | {t.mean_quote:.4f} | "
                   f"{t.observed:.4f} | {t.bias:+.4f} | [{t.ci_low:+.4f}, {t.ci_high:+.4f}] | "
-                  f"{'**yes**' if t.significant else 'no'} |")
+                  f"[{t.ci_low_adj:+.4f}, {t.ci_high_adj:+.4f}] | "
+                  f"{'**yes**' if t.significant_adjusted else ('nominal only' if t.significant else 'no')} |")
         A("")
         A("What those two tables say:")
         A("")
@@ -1148,7 +1663,13 @@ def build_report(ctx: dict) -> str:
     A("  fresh. This is the largest single threat and it runs *in the model's favour*, so")
     A("  the headline comparison flatters the model. It is quantified rather than left as a")
     A("  caveat — see the fairness control above, which is the number to quote when asked")
-    A("  whether the model forecasts better than the book. Removing this threat properly")
+    A("  whether the model forecasts better than the book, and the perfect-forecaster")
+    A("  baseline, which says how much of the headline freshness alone accounts for.")
+    A("  The control is built as an *as-of* forecast: spot, sigma, TWAP progress and the")
+    A("  variance horizon all move back to the book's last publication together. Staling")
+    A("  only the spot understates the difference by a measured amount, because a forecast")
+    A("  assembled from two different instants is not the correct conditional probability")
+    A("  under either of them and Brier is strictly proper. Removing this threat properly")
     A("  needs the recorder's 1-second book capture replayed against the same windows.")
     A("- **Thin model tails.** The model's longshot quotes are measurably overconfident:")
     A("  it under-predicts sub-25c outcomes that then happen. That is the no-jump,")
@@ -1178,6 +1699,7 @@ def run_series(
     n_boot: int,
     limit: int | None = None,
     days: float | None = None,
+    n_sims: int = 8,
 ) -> tuple[dict, TokenAudit]:
     records = load_records(series, data_dir)
     if days:
@@ -1236,6 +1758,53 @@ def run_series(
     oos_stale = compare(stale_points, n_boot=n_boot)
     log.info("%s held out %s (staled to book vintage): %s", series, PRIMARY.name, oos_stale.summary())
 
+    # The control this report used to run, kept as a row rather than as a
+    # memory: stale spot, but the horizon and the volatility estimate both still
+    # taken at the evaluation instant. It is not a candidate control and it is
+    # not defensible -- it is here so the cost of the defect is a number in the
+    # table instead of a claim in a commit message.
+    legacy_points = score_windows(
+        [
+            dataclasses.replace(
+                b.window,
+                prices=_stale_price_array(b.window.timestamps, b.window.prices, b.quote_times),
+            )
+            for b in held_out
+        ],
+        sigma=make_sigma_estimator(PRIMARY.sigma_kind, PRIMARY.lookback, PRIMARY.multiplier),
+        fractions=FRACTIONS,
+    )
+    oos_stale_legacy = compare(legacy_points, n_boot=n_boot)
+    log.info(
+        "%s held out %s (discarded control: stale spot, fresh horizon): %s",
+        series,
+        PRIMARY.name,
+        oos_stale_legacy.summary(),
+    )
+
+    # What freshness alone is worth, measured on a forecaster that cannot be
+    # beaten. The volatility handed to the simulation is the one the real run
+    # estimated for that window, averaged over its evaluation points.
+    sigma_by_window: dict[float, list[float]] = {}
+    for pt in primary_points:
+        key = float(held_out[pt.window_index].window.timestamps[0])
+        sigma_by_window.setdefault(key, []).append(pt.sigma)
+    baseline = simulate_freshness_baseline(
+        held_out,
+        {k: float(np.mean(v)) for k, v in sigma_by_window.items()},
+        n_sims=n_sims,
+        n_boot=n_boot,
+    )
+    log.info(
+        "%s freshness baseline: perfect forecaster gains %+.5f from vintage alone "
+        "(CI [%+.5f, %+.5f]); mis-built control bias %+.5f",
+        series,
+        baseline.freshness.diff,
+        baseline.freshness.ci_low,
+        baseline.freshness.ci_high,
+        baseline.construction_bias.diff,
+    )
+
     # Full-sample diagnostics: these describe the book, not a forecast contest,
     # so there is nothing to hold out and every window is used.
     _, all_points = evaluate(bridged, PRIMARY, n_boot=1)
@@ -1258,6 +1827,16 @@ def run_series(
             for label, lo, hi in TAIL_REGIONS
             if (t := tail_bias(subset, "market", lo, hi, label, n_boot=n_boot)) is not None
         ]
+
+    # Every tail test above is one look at the same data at a nominal 95%.
+    # Reporting a warning about multiplicity and then quoting the raw flags as
+    # findings -- which an earlier version of this report did -- is worse than
+    # not warning at all, because the warning makes it look handled. The family
+    # is closed here, counted, and every interval is widened to it.
+    tail_family = [t for group in tails.values() for t in group]
+    tail_family += [t for group in tails_by_fraction.values() for t in group]
+    for t in tail_family:
+        t.apply_multiplicity(len(tail_family))
 
     # Settlement regime changed under the sample on 2026-08-07. The TWAP branch
     # of the model is the part most likely to hold an edge and it is exercised
@@ -1310,12 +1889,19 @@ def run_series(
         "oos_rows": oos_rows,
         "oos_primary": oos_primary,
         "oos_stale": oos_stale,
+        "oos_stale_legacy": oos_stale_legacy,
+        "baseline": baseline,
+        # How much of its free freshness advantage the model failed to convert.
+        # Negative means a forecaster that was merely perfect, with no more
+        # information than the model had, would have beaten the book by more.
+        "excess_over_perfect": oos_primary.brier_diff - baseline.freshness.diff,
         "winner": winner,
         "market_diag": market_diag,
         "model_diag": model_diag,
         "regime_rows": regime_rows,
         "tails": tails,
         "tails_by_fraction": tails_by_fraction,
+        "tail_family_size": len(tail_family),
         "base_rate_brier": base * (1.0 - base),
         "basis_agree": float(np.mean(agree)),
         "basis_disagree_n": int(np.sum(~agree)),
@@ -1324,17 +1910,76 @@ def run_series(
     return stats, audit
 
 
+def _methodology_scale(s: dict) -> float:
+    """How much a single methodological correction moved this control, measured.
+
+    Two measurements of the same thing, and the larger is taken: the simulated
+    construction artefact of the discarded control, and how far the real
+    reported difference actually moved when that control was replaced. Both are
+    computed in this run; neither is an assumed error bar.
+    """
+    return max(
+        abs(s["baseline"].construction_bias.diff),
+        abs(s["oos_stale"].brier_diff - s["oos_stale_legacy"].brier_diff),
+    )
+
+
+def _strength(v: Verdict, methodology_scale: float = 0.0) -> str:
+    """How firmly the control's sign is established. Statistics *and* method.
+
+    "The interval excludes zero" is a cliff, and a result standing one step back
+    from the cliff should not be written up in the same words as one standing a
+    mile back. Two separate things can put it near the edge:
+
+    * **Sampling.** The share of bootstrap resamples on the wrong side of zero
+      is the continuous version of the cliff. Above 5% the sign is not
+      established at all; 1-5% establishes it marginally.
+    * **Method.** If the end of the interval nearer zero is closer to zero than
+      the amount a *single* methodological correction already moved this very
+      number, then one more defect of the size we have already found once would
+      have erased the finding. That is not a decisive result no matter what the
+      bootstrap says, and calling it one would repeat the mistake this whole
+      round exists to correct.
+
+    An earlier version of this report said "entirely below zero... significantly
+    so" for a control whose upper end sat within a thousandth of zero and whose
+    construction was wrong. Hence both tests.
+    """
+    if not (v.ci_high < 0.0 or v.ci_low > 0.0):
+        return "not established"
+    p = v.p_above_zero
+    if not (p < 0.01 or p > 0.99):
+        return "marginal"
+    near_zero = min(abs(v.ci_low), abs(v.ci_high))
+    if methodology_scale > 0.0 and near_zero < methodology_scale:
+        return "fragile"
+    return "decisive"
+
+
+def pct_of(s: dict) -> float:
+    """The headline difference as a percentage of the market's Brier."""
+    v = s["oos_primary"]
+    return 100.0 * v.brier_diff / v.brier_market if v.brier_market else 0.0
+
+
 def _verdict_text(series_stats: dict) -> str:
     """The verdict, with the fairness control given authority over the raw number.
 
     A model that reads a 1-second-old spot while the benchmark it is scored
     against is up to 60 seconds stale will win on Brier without forecasting
-    anything, and the shorter the window the bigger that free win looks. On the
-    5-minute series the raw comparison clears the gate with a confidence
-    interval well clear of zero and reverses completely once both forecasters
-    are held to the same information vintage. So `beats_market` on the raw
-    comparison is not sufficient here: the gate is only cleared when the edge
-    survives the control.
+    anything, and the shorter the window the bigger that free win looks. So
+    `beats_market` on the raw comparison is not sufficient here: the gate is
+    only cleared when the edge survives the control.
+
+    Two disciplines this function has had to learn:
+
+    * **Do not assert a reversal that has not happened.** The artefact branch
+      used to claim "the difference reverses" whenever the headline beat the
+      book and the control's lower bound touched zero, without ever checking
+      that the control's difference was actually negative.
+    * **Do not launder a marginal result into a decisive one.** The strength of
+      the control's conclusion is graded from its own bootstrap and the wording
+      follows it, rather than the wording being fixed and the number dropped in.
     """
     lines: list[str] = []
     for series, s in series_stats.items():
@@ -1351,21 +1996,62 @@ def _verdict_text(series_stats: dict) -> str:
                 f"[{st.ci_low:+.5f}, {st.ci_high:+.5f}]."
             )
         elif v.beats_market:
+            # "Reverses" requires the controlled difference to actually be
+            # negative, not merely to have lost significance.
+            if st.brier_diff < 0:
+                moved = (
+                    f"the difference reverses to {st.brier_diff:+.5f}, CI "
+                    f"[{st.ci_low:+.5f}, {st.ci_high:+.5f}]"
+                )
+            else:
+                moved = (
+                    f"the difference collapses to {st.brier_diff:+.5f}, CI "
+                    f"[{st.ci_low:+.5f}, {st.ci_high:+.5f}] — still nominally the model's way, "
+                    "but no longer clear of zero"
+                )
+            strength = _strength(st, _methodology_scale(s))
+            if st.brier_diff < 0 and strength == "decisive":
+                tail = (
+                    " On equal information the book is the better forecaster, and the control's "
+                    f"interval clears zero decisively ({st.p_above_zero:.1%} of resamples put "
+                    "the model at or above the book). The *size* of the deficit is another "
+                    f"matter: the interval's near end is {abs(st.ci_high):.5f}, around "
+                    f"{100.0 * abs(st.ci_high) / st.brier_market:.1f}% of the book's own Brier, "
+                    "so this establishes a direction and not much of a magnitude."
+                )
+            elif st.brier_diff < 0 and strength == "fragile":
+                tail = (
+                    " On equal information the book is the better forecaster — but read that as "
+                    "**the direction of the evidence, not a decisive result**. The bootstrap is "
+                    f"clean enough ({st.p_above_zero:.1%} of resamples put the model at or above "
+                    f"the book), yet the interval's near end sits only {abs(st.ci_high):.5f} from "
+                    f"zero, which is less than the {_methodology_scale(s):.5f} that correcting a "
+                    "single defect in this very control already moved the answer. One more "
+                    "methodological error of a size we have demonstrably made once would erase "
+                    "it."
+                )
+            elif st.brier_diff < 0 and strength == "marginal":
+                tail = (
+                    " On equal information the book is the better forecaster — but **marginally, "
+                    f"not decisively**: {st.p_above_zero:.1%} of bootstrap resamples still put "
+                    "the model at or above the book, and the interval's near end sits "
+                    f"{abs(st.ci_high):.5f} from zero. The direction is the right one to act on; "
+                    "the strength of it is not."
+                )
+            else:
+                tail = (
+                    " On equal information the comparison is a tie: the controlled interval "
+                    "includes zero and neither forecaster is established as better."
+                )
             head = (
                 f"**`{series}`: the raw comparison says the model beats the book — and that is "
-                f"an artefact.** Held-out Brier {v.brier_model:.5f} vs {v.brier_market:.5f}, "
-                f"a difference of {v.brier_diff:+.5f} ({pct:+.2f}%) with 95% CI "
-                f"[{v.ci_low:+.5f}, {v.ci_high:+.5f}] — an interval clear of zero, which taken "
-                "at face value would clear this gate. It does not survive contact with the "
-                f"fairness control: give the model the same 1-minute-stale view of spot that "
-                f"the book's published quote has, and the difference reverses to "
-                f"{st.brier_diff:+.5f}, CI [{st.ci_low:+.5f}, {st.ci_high:+.5f}]"
-                + (
-                    ", entirely below zero. On equal information the book is the better "
-                    "forecaster, significantly so."
-                    if st.ci_high < 0
-                    else "."
-                )
+                f"an artefact of information vintage.** Held-out Brier {v.brier_model:.5f} vs "
+                f"{v.brier_market:.5f}, a difference of {v.brier_diff:+.5f} ({pct:+.2f}%) with "
+                f"95% CI [{v.ci_low:+.5f}, {v.ci_high:+.5f}] — an interval clear of zero, which "
+                "taken at face value would clear this gate. It does not survive contact with "
+                "the fairness control: make the model's whole forecast as of the book's last "
+                f"published quote — spot, volatility, horizon and all — and {moved}."
+                + tail
                 + f" **The model does not beat the market on `{series}`.**"
             )
         else:
@@ -1411,20 +2097,79 @@ def _verdict_text(series_stats: dict) -> str:
         if s["oos_primary"].beats_market and s["oos_stale"].ci_low <= 0.0
     ]
     if artefactual:
+        for slug in artefactual:
+            s = series_stats[slug]
+            st = s["oos_stale"]
+            fr = s["baseline"].freshness
+            excess = s["excess_over_perfect"]
+            strength = _strength(st, _methodology_scale(s))
+            lines.append(
+                f"**Read this part before anything else.** On `{slug}` the raw "
+                "model-versus-midpoint comparison clears the gate with a confidence interval "
+                "comfortably clear of zero. Reported on its own it would be a strong positive "
+                "result and would authorise a taker lane. It is not real. The benchmark is read "
+                "from `/prices-history`, which publishes about once a minute, so the model was "
+                f"being scored with a mean of {st.mean_staleness:.0f} seconds more information "
+                "than the forecaster it was beating — and on a "
+                f"{s['nominal_secs'] // 60}-minute window that is a large share of the horizon, "
+                "which is why the artefact is largest exactly where the raw result looks best."
+            )
+            lines.append("")
+            lines.append(
+                "**How large an artefact?** Simulate a forecaster that is *exactly right* and "
+                "give it the same freshness advantage over the same windows: vintage alone is "
+                f"worth {fr.diff:+.5f} Brier to it (CI [{fr.ci_low:+.5f}, {fr.ci_high:+.5f}]). "
+                f"The real model's headline gap is {s['oos_primary'].brier_diff:+.5f}. So the "
+                f"model came in **{abs(excess):.5f} {'below' if excess < 0 else 'above'}** what "
+                "freshness alone would have bought a perfect forecaster"
+                + (
+                    ". Handed a free head start, it converted less than all of it: on equal "
+                    "information there is nothing left over, and the honest reading of the "
+                    "headline is that it measures the publication schedule of the endpoint the "
+                    "benchmark came from."
+                    if excess < 0
+                    else ", which is the one quantity in this report that would survive the "
+                    "freshness objection and needs re-testing on 1-second book capture."
+                )
+            )
+            lines.append("")
+            lines.append(
+                "**And at what confidence?** Equalising the vintage moves the held-out "
+                f"difference from {s['oos_primary'].brier_diff:+.5f} to {st.brier_diff:+.5f}, "
+                f"CI [{st.ci_low:+.5f}, {st.ci_high:+.5f}]. "
+                + (
+                    "That interval lies below zero, so the model is the *worse* forecaster on "
+                    f"equal information — {st.p_above_zero:.1%} of bootstrap resamples put it at "
+                    "or above the book. But the deficit is small in absolute terms and its near "
+                    f"bound is only {abs(st.ci_high):.5f}"
+                    + (
+                        f", which is less than the {_methodology_scale(s):.5f} that fixing one "
+                        "defect in this control already moved the answer. **Marginal, not "
+                        "decisive.**"
+                        if strength == "fragile"
+                        else ". Read the direction as established and the magnitude as loose."
+                    )
+                    if st.brier_diff < 0 and st.ci_high < 0
+                    else "That interval includes zero: on equal information the two forecasters "
+                    "are not distinguishable at this sample size."
+                )
+                + f" Two claims must be kept apart. That the {pct_of(s):+.1f}% headline is a "
+                "freshness artefact is **settled** — it follows from how the benchmark is "
+                "published and is reproduced by a simulation that predicts its size. That the "
+                "model is actually *worse* than the midpoint is a much weaker claim resting on a "
+                "small residual, and it should be stated as the direction of the evidence rather "
+                "than as a measured deficit."
+            )
+            lines.append("")
         lines.append(
-            "**Read this part before anything else.** On "
-            + ", ".join(f"`{x}`" for x in artefactual)
-            + " the raw model-versus-midpoint comparison clears the gate with a confidence "
-            "interval comfortably clear of zero. Reported on its own it would be a strong "
-            "positive result and would authorise a taker lane. It is not real. The benchmark "
-            "is read from `/prices-history`, which publishes about once a minute, so the model "
-            "was being scored with up to 60 seconds more information than the forecaster it "
-            "was beating — and on a 5-minute window 60 seconds is a fifth of the horizon, "
-            "which is why the artefact is largest exactly where the raw result looks best. "
-            "Equalise the information vintage and the sign flips. **This is the failure mode "
-            "the gate exists to catch, and it was caught by a control, not by the headline "
-            "number.** Any future comparison against a `/prices-history` benchmark carries the "
-            "same defect and must run the same control."
+            "**This is the failure mode the gate exists to catch, and it was caught by a "
+            "control, not by the headline number.** Any future comparison against a "
+            "`/prices-history` benchmark carries the same defect and must run the same control "
+            "— built as an *as-of* forecast, with the horizon moved back along with the spot. "
+            "A control that stales only the spot is itself biased against the model, because "
+            "Brier is strictly proper and a forecast built from two different instants is the "
+            "correct answer to no question. That defect was present in an earlier version of "
+            "this report and is now measured directly in the perfect-forecaster section."
         )
         lines.append("")
     if genuine:
@@ -1447,16 +2192,35 @@ def _verdict_text(series_stats: dict) -> str:
             parts = []
             for slug, s in positive.items():
                 pr, st = s["oos_primary"], s["oos_stale"]
+                fr = s["baseline"].freshness
+                excess = s["excess_over_perfect"]
                 share = (pr.brier_diff - st.brier_diff) / pr.brier_diff
                 if st.brier_diff < 0 and st.ci_high < 0:
+                    graded = _strength(st)
                     parts.append(
-                        f"on `{slug}`, handicapping the model to the book's own 1-minute vintage "
+                        f"on `{slug}`, making the model's forecast as of the book's own vintage "
                         f"**flips the sign** — the held-out difference goes from "
                         f"{pr.brier_diff:+.5f} to {st.brier_diff:+.5f} with a 95% CI of "
-                        f"[{st.ci_low:+.5f}, {st.ci_high:+.5f}], entirely below zero. Given the "
-                        "same information vintage the book is **significantly better** than the "
-                        "model. The whole apparent margin was freshness, and underneath it the "
-                        "model is the weaker forecaster."
+                        f"[{st.ci_low:+.5f}, {st.ci_high:+.5f}], below zero"
+                        + (
+                            ". Given the same information vintage the book is the better "
+                            f"forecaster ({st.p_above_zero:.1%} of resamples say otherwise), "
+                            "though the deficit is small — the interval's near end is "
+                            f"{abs(st.ci_high):.5f}, about "
+                            f"{100.0 * abs(st.ci_high) / st.brier_market:.1f}% of the book's own "
+                            "Brier — so the direction is established and the magnitude is not."
+                            if graded == "decisive"
+                            else f", though {st.p_above_zero:.1%} of resamples still put the "
+                            "model at or above the book and the near end of the interval "
+                            f"({abs(st.ci_high):.5f}) is within the range a further "
+                            "methodological correction could move. Read it as the direction of "
+                            "the evidence, not a decisive result."
+                        )
+                        + " Set against a perfect forecaster handed the same freshness advantage "
+                        f"(worth {fr.diff:+.5f} on these windows), the model came in "
+                        f"{abs(excess):.5f} {'short' if excess < 0 else 'ahead'} — which is the "
+                        "comparison worth quoting, because the raw margin measures the "
+                        "benchmark's publication schedule more than it measures the model."
                     )
                 elif st.brier_diff < 0:
                     parts.append(
@@ -1479,26 +2243,99 @@ def _verdict_text(series_stats: dict) -> str:
                 "the obvious artefact was tested directly rather than argued about — "
                 + " ".join(parts)
                 + " The headline number should therefore be read as the *upper* bound of what "
-                "this model can do, obtained by giving it a 59-second information advantage "
-                "over the forecaster it is being compared against."
+                "this model can do, obtained by handing it a mean information advantage of "
+                + ", ".join(
+                    f"{s['oos_stale'].mean_staleness:.0f}s on `{slug}`"
+                    for slug, s in positive.items()
+                )
+                + " over the forecaster it is being compared against."
             )
             lines.append("")
+        worse_strength = {
+            slug: _strength(s["oos_stale"], _methodology_scale(s))
+            for slug, s in series_stats.items()
+            if s["oos_stale"].brier_diff < 0
+        }
+        any_marginal = any(v in ("marginal", "fragile") for v in worse_strength.values())
         lines.append(
             "**Gate outcome: Lane B (taker) is not authorised.** The model does not out-forecast "
-            "the number already printed in the book, so there is no directional edge to trade "
-            "into, and taker fees would be paid out of nothing. This is the outcome the gate was "
-            "built to catch, and it matches the OpenMarket null result (arXiv 2607.26245) on "
-            "these same markets. "
+            "the number already printed in the book on equal information, so there is no "
+            "directional edge to trade into, and taker fees would be paid out of nothing. This "
+            "is the outcome the gate was built to catch, and it matches the OpenMarket null "
+            "result (arXiv 2607.26245) on these same markets. "
             "**Lane A (maker) survives, with one correction.** Quoting two-sided earns spread, "
             "fee rebates and a liquidity-rewards share without needing to out-forecast anything. "
             "But the fairness control above rules out the tempting next step: on equal-vintage "
-            "information the model is a *worse* forecaster than the midpoint, so it must not be "
-            "used as the centre of the quote. Anchor the centre on the book's own midpoint and "
-            "use the model only for what it is actually good for — setting quote width from "
-            "sigma, shaping inventory skew, and flagging when to stop quoting. Any design that "
-            "quotes around `fair_value` instead of around the mid is, on this evidence, "
-            "systematically leaning the wrong way."
+            "information the model is not better than the midpoint"
+            + (
+                ", and the evidence leans towards it being worse — marginally rather than "
+                "decisively, but the lean is not in a direction that helps."
+                if any_marginal
+                else ", and the evidence that it is worse is stronger than marginal."
+            )
+            + " Either way it must not be used as the centre of the quote. Anchor the centre on "
+            "the book's own midpoint and use the model only for what it is actually good for — "
+            "setting quote width from sigma, shaping inventory skew, and flagging when to stop "
+            "quoting. Any design that quotes around `fair_value` instead of around the mid is, "
+            "on this evidence, systematically leaning the wrong way. **This recommendation does "
+            "not depend on the marginal part.** It follows from the absence of an established "
+            "edge, not from a measured deficit, and it would be the same if the controlled "
+            "difference were exactly zero."
         )
+        lines.append("")
+
+    # Two caveats the body of the report surfaces and the verdict used to drop.
+    # Both narrow what this result covers, so they belong next to it rather than
+    # four hundred lines below it.
+    caveats: list[str] = []
+    twap = {
+        slug: s
+        for slug, s in series_stats.items()
+        if s["n_twap"] and s["baseline"].endgame_points == 0
+    }
+    if twap:
+        counts = "; ".join(
+            f"`{slug}` {s['n_twap']} of {s['n_windows']}" for slug, s in twap.items()
+        )
+        caveats.append(
+            f"**The TWAP endgame is untested.** Only a minority of windows settle on a Chainlink "
+            f"TWAP at all ({counts}), and at the evaluation fractions {list(FRACTIONS)} the time "
+            "remaining always exceeds the lookback — so the endgame blend in "
+            "`model/fair_value.py`, the branch built for the last seconds and the one most "
+            "likely to hold an edge, is **never exercised by any number in this report**. Where "
+            "`w > 0` it changes only the variance horizon. Nothing here argues either way about "
+            "the part of the model that was written for the endgame."
+        )
+    basis_bits = []
+    for slug, s in series_stats.items():
+        near = [row for row in s["basis_by_dist"] if row[0] == 0.0]
+        if near:
+            _, hi, n_near, agree_near = near[0]
+            basis_bits.append(
+                f"`{slug}` {s['basis_agree']:.1%} overall, {agree_near:.1%} on the {n_near} "
+                f"windows settling within {hi:.0e} of their open"
+            )
+        else:
+            basis_bits.append(f"`{slug}` {s['basis_agree']:.1%} overall")
+    if basis_bits:
+        caveats.append(
+            "**Binance is not the settlement feed.** Applying the venue's own settlement rule to "
+            "the Binance path reproduces the realised outcome on "
+            + "; ".join(basis_bits)
+            + " — barely better than a coin flip exactly where the money is. This noise degrades "
+            "the model and leaves the market benchmark untouched, because the book is not "
+            "reading Binance. So it does not undermine the comparison; it reinforces the "
+            "conclusion, and specifically it is a further argument against a **Binance-fed** "
+            "taker lane. Fixing it would mean sourcing the Chainlink feed itself, not tuning "
+            "anything in `model/`."
+        )
+    if caveats:
+        lines.append("**Two limits on what any of this covers, both of which the body of the")
+        lines.append("report measures and the verdict previously left out:**")
+        lines.append("")
+        for c in caveats:
+            lines.append(f"- {c}")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -1511,6 +2348,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument("--split", type=float, default=0.7, help="in-sample fraction (default 0.7)")
     parser.add_argument("--n-boot", type=int, default=2000)
+    parser.add_argument(
+        "--n-sims",
+        type=int,
+        default=8,
+        help="replicates per held-out window in the perfect-forecaster simulation",
+    )
     parser.add_argument("--limit", type=int, help="use only the most recent N windows")
     parser.add_argument(
         "--days", type=float, help="restrict to the most recent N days of stored windows"
@@ -1533,14 +2376,37 @@ def main(argv: list[str] | None = None) -> int:
         if slug not in nominal:
             raise SystemExit(f"unknown series {slug!r}; expected one of {sorted(nominal)}")
         stats, audit = run_series(
-            slug, nominal[slug], args.data_dir, args.split, args.n_boot, args.limit, args.days
+            slug,
+            nominal[slug],
+            args.data_dir,
+            args.split,
+            args.n_boot,
+            args.limit,
+            args.days,
+            args.n_sims,
         )
         series_stats[slug] = stats
         audits[slug] = audit
 
+    # Record the exact invocation. A report whose numbers cannot be regenerated
+    # is a set of assertions, and the sample here depends on --days and --split
+    # in ways no reader could guess from the tables.
+    invocation = " ".join(
+        ["python3 -m analysis.run_calibration"]
+        + [f"--series {slug}" for slug in selected]
+        + [f"--days {args.days:g}"] * bool(args.days)
+        + [f"--limit {args.limit}"] * bool(args.limit)
+        + [
+            f"--split {args.split:g}",
+            f"--n-boot {args.n_boot}",
+            f"--n-sims {args.n_sims}",
+        ]
+    )
+
     ctx = {
         "series": series_stats,
         "audits": audits,
+        "invocation": invocation,
         "verdict_text": _verdict_text(series_stats),
     }
     args.out.write_text(build_report(ctx))

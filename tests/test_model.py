@@ -25,6 +25,7 @@ from model.calibration import (  # noqa: E402
     brier_score,
     compare,
     log_loss,
+    paired_brier_diff,
     reliability_curve,
     score_windows,
     skill_score,
@@ -517,9 +518,27 @@ def test_a_worse_model_is_reported_as_not_beating_the_market():
     assert not verdict.beats_market
 
 
+# Duplicating every point inside its window doubles the point count while
+# adding no information at all. The two resampling schemes predict different,
+# non-overlapping things for what that does to the interval width:
+#
+#   clustered by window -> ratio exactly 1.0. The same windows are drawn with
+#       the same probabilities and each contributes the same mean, so the whole
+#       bootstrap distribution is unchanged bit for bit.
+#   resampled by point  -> ratio 1/sqrt(2) = 0.707. Twice the "observations",
+#       so the standard error shrinks by sqrt(2) and significance is
+#       manufactured out of duplicated rows.
+#
+# An earlier version of this test asserted rel=0.35, i.e. it accepted anything
+# in [0.65, 1.35] -- which contains 0.707. It passed on precisely the bug it is
+# named after. The tolerance below has to stay far tighter than the gap between
+# the two predictions, and the assertions below check that it is.
+_CLUSTERED_WIDTH_RATIO = 1.0
+_POINT_LEVEL_WIDTH_RATIO = 1.0 / math.sqrt(2.0)
+_RATIO_TOL = 1e-6
+
+
 def test_bootstrap_clusters_by_window():
-    # Duplicating every point inside its window must not tighten the interval;
-    # if the bootstrap resampled points independently, it would.
     windows = synth_windows(30, seed=106)
     points = score_windows(windows, sigma=SIGMA)
     doubled = points + [type(pt)(**pt.__dict__) for pt in points]
@@ -527,7 +546,192 @@ def test_bootstrap_clusters_by_window():
     b = compare(doubled, n_boot=400, seed=3)
     width_a = a.ci_high - a.ci_low
     width_b = b.ci_high - b.ci_low
-    assert width_b == pytest.approx(width_a, rel=0.35)
+    assert width_a > 0.0
+    ratio = width_b / width_a
+
+    # The clustered prediction, to a tolerance that a point-level bootstrap
+    # cannot reach: 0.707 is ~300000 times the tolerance away from 1.0.
+    assert ratio == pytest.approx(_CLUSTERED_WIDTH_RATIO, rel=_RATIO_TOL)
+    assert abs(_POINT_LEVEL_WIDTH_RATIO - _CLUSTERED_WIDTH_RATIO) > 1000.0 * _RATIO_TOL
+    assert abs(ratio - _POINT_LEVEL_WIDTH_RATIO) > 0.1
+
+
+def test_point_level_bootstrap_would_be_caught():
+    """The discriminating power of the test above, demonstrated rather than assumed.
+
+    Resampling points instead of windows is written out here and shown to land
+    near 1/sqrt(2), well outside the tolerance the clustered test allows. Without
+    this, tightening that tolerance is an act of faith: nothing in the suite
+    would show that the rejected regime is actually rejected.
+    """
+    windows = synth_windows(30, seed=106)
+    points = score_windows(windows, sigma=SIGMA)
+    doubled = points + [type(pt)(**pt.__dict__) for pt in points]
+
+    def point_level_width(pts, n_boot=400, seed=3):
+        p_model = np.array([pt.p_model for pt in pts])
+        p_market = np.array([pt.p_market for pt in pts])
+        y = np.array([pt.outcome for pt in pts], dtype=float)
+        errs = (p_market - y) ** 2 - (p_model - y) ** 2
+        rng = np.random.default_rng(seed)
+        draws = np.array(
+            [errs[rng.integers(0, errs.size, size=errs.size)].mean() for _ in range(n_boot)]
+        )
+        lo, hi = np.quantile(draws, [0.025, 0.975])
+        return float(hi - lo)
+
+    ratio = point_level_width(doubled) / point_level_width(points)
+    # Near the sqrt(2) prediction, and nowhere near what the clustered
+    # bootstrap gives -- so the tolerance in the test above genuinely separates
+    # the two regimes rather than covering both.
+    assert ratio == pytest.approx(_POINT_LEVEL_WIDTH_RATIO, abs=0.06)
+    assert abs(ratio - _CLUSTERED_WIDTH_RATIO) > 0.1
+
+
+# --------------------------------------------------------------------------
+# information vintage: the fairness control has to be an as-of forecast
+# --------------------------------------------------------------------------
+
+
+def test_as_of_times_stale_the_spot_and_the_horizon_together():
+    """A staled forecast must be the one that instant's information supports.
+
+    The failure this guards is specific and it has a sign: staling the spot
+    while leaving the time to expiry at the evaluation instant produces a
+    probability that is not the correct conditional under *any* information
+    set, which under a strictly proper score is a penalty no forecaster can
+    avoid. Here the two are checked to move together by reproducing the staled
+    forecast from `prob_up` directly, with tau measured from the as-of instant.
+    """
+    win = synth_windows(1, seed=201)[0]
+    quotes = np.array([win.spec.t_open + 10.0 * k for k in range(1, 6)])  # every 10s to t+50
+    staled = SettledWindow(
+        spec=win.spec,
+        timestamps=win.timestamps,
+        prices=win.prices,
+        market_mid=win.market_mid,
+        outcome=win.outcome,
+        as_of_times=quotes,
+    )
+    (pt,) = score_windows([staled], sigma=SIGMA, fractions=(0.5,))
+
+    # 0.5 of a 300s window is t+150; the last quote at or before that is t+50.
+    assert pt.t_eval == pytest.approx(win.spec.t_open + 150.0)
+    assert pt.as_of == pytest.approx(win.spec.t_open + 50.0)
+    assert pt.staleness == pytest.approx(100.0)
+
+    idx = int(np.searchsorted(win.timestamps, pt.as_of, side="right")) - 1
+    assert pt.spot == pytest.approx(float(win.prices[idx]))
+    expected = prob_up(win.spec, spot=pt.spot, now=pt.as_of, sigma=SIGMA)
+    assert pt.p_model == pytest.approx(expected)
+
+    # And it is *not* the mis-built version: same stale spot, horizon left at
+    # the evaluation instant. If these coincided the test would prove nothing,
+    # so the two are required to differ.
+    mis_built = prob_up(win.spec, spot=pt.spot, now=pt.t_eval, sigma=SIGMA)
+    assert abs(mis_built - expected) > 1e-9
+
+
+def test_the_benchmark_is_not_staled_with_the_model():
+    """Only the model is handicapped; the book's published number stays put."""
+    win = synth_windows(1, seed=202)[0]
+    mid = np.linspace(0.30, 0.70, win.timestamps.size)
+    quotes = np.array([win.spec.t_open + 10.0])
+    staled = SettledWindow(
+        spec=win.spec,
+        timestamps=win.timestamps,
+        prices=win.prices,
+        market_mid=mid,
+        outcome=win.outcome,
+        as_of_times=quotes,
+    )
+    (pt,) = score_windows([staled], sigma=SIGMA, fractions=(0.5,))
+    eval_idx = int(np.searchsorted(win.timestamps, pt.t_eval, side="right")) - 1
+    assert pt.p_market == pytest.approx(float(mid[eval_idx]))
+    # The as-of index would have given a very different (much earlier) quote.
+    as_of_idx = int(np.searchsorted(win.timestamps, pt.as_of, side="right")) - 1
+    assert abs(mid[as_of_idx] - mid[eval_idx]) > 0.1
+
+
+def test_no_as_of_grid_means_no_handicap():
+    windows = synth_windows(4, seed=203)
+    points = score_windows(windows, sigma=SIGMA)
+    assert all(pt.as_of == pt.t_eval for pt in points)
+    assert all(pt.staleness == 0.0 for pt in points)
+
+
+def test_a_staler_forecast_of_a_diffusing_price_scores_worse():
+    """Freshness alone is worth Brier, which is the whole reason for the control.
+
+    Same forecaster, same windows, two vintages, scored on the same outcomes:
+    the fresher arm must win. If it did not, the fairness control would be
+    measuring nothing and the report's central claim would have no basis.
+    """
+    windows = synth_windows(200, seed=204)
+    quoted = [
+        SettledWindow(
+            spec=w.spec,
+            timestamps=w.timestamps,
+            prices=w.prices,
+            market_mid=w.market_mid,
+            outcome=w.outcome,
+            as_of_times=np.array([w.spec.t_open + 60.0 * k for k in range(5)]),
+        )
+        for w in windows
+    ]
+    fresh = score_windows(windows, sigma=SIGMA)
+    stale = score_windows(quoted, sigma=SIGMA)
+    y = np.array([pt.outcome for pt in fresh], dtype=float)
+    win_idx = np.array([pt.window_index for pt in fresh])
+    gap = paired_brier_diff(
+        np.array([pt.p_model for pt in stale]),
+        np.array([pt.p_model for pt in fresh]),
+        y,
+        win_idx,
+        n_boot=400,
+        seed=11,
+    )
+    assert gap.diff > 0.0
+    assert gap.ci_low > 0.0
+    assert gap.brier_benchmark > gap.brier_competitor
+
+
+def test_as_of_grid_is_validated_and_refuses_to_guess():
+    win = synth_windows(1, seed=205)[0]
+    with pytest.raises(ValueError, match="non-decreasing"):
+        SettledWindow(
+            spec=win.spec,
+            timestamps=win.timestamps,
+            prices=win.prices,
+            market_mid=win.market_mid,
+            outcome=win.outcome,
+            as_of_times=np.array([win.spec.t_open + 50.0, win.spec.t_open + 10.0]),
+        )
+    # A grid whose first instant is after the evaluation point is a data
+    # problem upstream; scoring it at full freshness would silently undo the
+    # control, so it raises instead.
+    late = SettledWindow(
+        spec=win.spec,
+        timestamps=win.timestamps,
+        prices=win.prices,
+        market_mid=win.market_mid,
+        outcome=win.outcome,
+        as_of_times=np.array([win.spec.t_close - 1.0]),
+    )
+    with pytest.raises(ValueError, match="no as-of instant at or before"):
+        score_windows([late], sigma=SIGMA, fractions=(0.5,))
+
+
+def test_paired_brier_diff_is_zero_against_itself():
+    windows = synth_windows(20, seed=206)
+    points = score_windows(windows, sigma=SIGMA)
+    p = np.array([pt.p_model for pt in points])
+    y = np.array([pt.outcome for pt in points], dtype=float)
+    w = np.array([pt.window_index for pt in points])
+    same = paired_brier_diff(p, p, y, w, n_boot=100, seed=1)
+    assert same.diff == pytest.approx(0.0)
+    assert same.ci_low == pytest.approx(0.0)
+    assert same.ci_high == pytest.approx(0.0)
 
 
 def test_verdict_reports_per_fraction_breakdown():

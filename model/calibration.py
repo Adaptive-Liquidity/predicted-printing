@@ -43,6 +43,7 @@ __all__ = [
     "SettledWindow",
     "ScoredPoint",
     "ReliabilityCurve",
+    "PairedDiff",
     "Verdict",
     "default_sigma_estimator",
     "score_windows",
@@ -50,6 +51,8 @@ __all__ = [
     "log_loss",
     "skill_score",
     "reliability_curve",
+    "cluster_bootstrap",
+    "paired_brier_diff",
     "compare",
 ]
 
@@ -72,6 +75,14 @@ class SettledWindow:
     The market midpoint must be a *probability*, not a cent price -- 0.62, not
     62. Nothing here can detect the difference, and a scale error would make
     the benchmark look catastrophically bad and the model look brilliant.
+
+    `as_of_times` is the optional **information-vintage grid**: the instants at
+    which the forecaster being scored learns anything new. Leave it None and the
+    forecaster is evaluated with everything observable at the evaluation instant
+    itself, which is the headline configuration. Supply the instants at which
+    the *benchmark* actually refreshed and the forecaster is handicapped to that
+    same vintage -- see `score_windows` for exactly what "same vintage" means,
+    because doing it by halves is worse than not doing it at all.
     """
 
     spec: WindowSpec
@@ -79,6 +90,7 @@ class SettledWindow:
     prices: np.ndarray
     market_mid: np.ndarray
     outcome: int
+    as_of_times: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         ts = np.asarray(self.timestamps, dtype=float)
@@ -102,11 +114,24 @@ class SettledWindow:
         object.__setattr__(self, "timestamps", ts)
         object.__setattr__(self, "prices", px)
         object.__setattr__(self, "market_mid", mid)
+        if self.as_of_times is not None:
+            aot = np.asarray(self.as_of_times, dtype=float)
+            if aot.ndim != 1 or aot.size == 0:
+                raise ValueError(f"as_of_times must be a non-empty 1-D array, got {aot.shape}")
+            if np.any(np.diff(aot) < 0.0):
+                raise ValueError("as_of_times must be non-decreasing")
+            object.__setattr__(self, "as_of_times", aot)
 
 
 @dataclass(frozen=True)
 class ScoredPoint:
-    """One (window, evaluation time) pair with both competing probabilities."""
+    """One (window, evaluation time) pair with both competing probabilities.
+
+    `t_eval` is when the two forecasts are compared; `as_of` is the vintage of
+    the information the *model* was allowed to use to make its forecast. They
+    are equal unless the window carries an `as_of_times` grid, and the gap
+    between them is the handicap the fairness control applies.
+    """
 
     window_index: int
     fraction: float
@@ -116,6 +141,12 @@ class ScoredPoint:
     p_model: float
     p_market: float
     outcome: int
+    as_of: float = float("nan")
+
+    @property
+    def staleness(self) -> float:
+        """Seconds of information the model was denied at this point."""
+        return self.t_eval - self.as_of
 
 
 @dataclass(frozen=True)
@@ -151,6 +182,19 @@ class Verdict:
     n_points: int
     by_fraction: dict[float, tuple[float, float]] = field(default_factory=dict)
     """fraction -> (model Brier, market Brier) at that point in the window."""
+    p_above_zero: float = float("nan")
+    """Share of bootstrap resamples in which the model was at least as good.
+
+    `beats_market` is a cliff edge; this says how far from the edge the result
+    sits. A control whose interval clears zero by a hair and one that clears it
+    by a mile both report `ci_high < 0`, and they do not mean the same thing.
+    """
+    mean_staleness: float = float("nan")
+    """Mean seconds of information the model was denied, over all points.
+
+    0.0 for the headline configuration; the measured publication lag of the
+    benchmark under the fairness control.
+    """
 
     def summary(self) -> str:
         verb = "beats" if self.beats_market else "does NOT beat"
@@ -195,8 +239,13 @@ def _index_at_or_before(timestamps: np.ndarray, t: float) -> int:
     return idx
 
 
-def _realized_twap(window: SettledWindow, t_eval: float) -> float | None:
+def _realized_twap(window: SettledWindow, as_of: float) -> float | None:
     """Average signal price over the elapsed part of the settlement window.
+
+    `as_of` is the forecaster's information instant, not necessarily the
+    evaluation instant: a handicapped forecaster has seen less of the averaging
+    window than has actually elapsed, and giving it the full elapsed average
+    would hand back part of the freshness the control is trying to remove.
 
     Returns None when the averaging window has not started. Note this averages
     the *signal* feed, not the settlement feed -- the same basis risk that
@@ -204,12 +253,35 @@ def _realized_twap(window: SettledWindow, t_eval: float) -> float | None:
     """
     w = window.spec.twap_lookback_s
     start = window.spec.t_close - w
-    if w <= 0.0 or t_eval <= start:
+    if w <= 0.0 or as_of <= start:
         return None
-    mask = (window.timestamps >= start) & (window.timestamps <= t_eval)
+    mask = (window.timestamps >= start) & (window.timestamps <= as_of)
     if not np.any(mask):
         return None
     return float(np.mean(window.prices[mask]))
+
+
+def _as_of_for(win: SettledWindow, t_eval: float) -> float:
+    """The instant whose information the model is allowed to use at `t_eval`.
+
+    With no `as_of_times` grid this is `t_eval` itself. With one it is the last
+    grid instant at or before `t_eval`, floored at the window's first
+    observation: when the benchmark's last refresh predates every price we hold
+    we cannot reach back to it, and the floor makes the handicap *smaller* than
+    reality rather than inventing a price. That direction matters -- the control
+    exists to stop the model being flattered, so where it is inexact it must err
+    towards flattering the model, not towards convicting it.
+    """
+    if win.as_of_times is None:
+        return t_eval
+    j = int(np.searchsorted(win.as_of_times, t_eval, side="right")) - 1
+    if j < 0:
+        raise ValueError(
+            f"no as-of instant at or before t={t_eval}; the first is "
+            f"{win.as_of_times[0]}. Filter these windows upstream rather than "
+            "silently scoring them at full freshness."
+        )
+    return max(float(win.as_of_times[j]), float(win.timestamps[0]))
 
 
 def score_windows(
@@ -220,7 +292,25 @@ def score_windows(
     """Evaluate model and market at fixed fractions of elapsed time per window.
 
     `sigma` is either a fixed per-sqrt-second value or a callable receiving the
-    (timestamps, prices) seen *up to and including* the evaluation point.
+    (timestamps, prices) seen *up to and including* the model's as-of instant.
+
+    **The model's forecast is made entirely as of one instant.** When the window
+    carries an `as_of_times` grid that instant is earlier than `t_eval`, and
+    *everything* the model reads moves back with it: the spot, the volatility
+    history, how much of the settlement TWAP has already been realised, and --
+    the one that is easy to miss -- the time to expiry, `tau = t_close - as_of`.
+
+    Staling the spot while leaving `tau` at the evaluation instant produces a
+    forecast that is not the correct conditional probability under *any*
+    information set. The Brier score is strictly proper, so any such deviation
+    raises expected Brier: a control built that way penalises the model even
+    when the model is perfect, and a comparison drawn from it is biased against
+    the model by an amount that has nothing to do with forecasting skill. It is
+    a mistake with a sign, which is the dangerous kind.
+
+    The benchmark is *not* handicapped: `p_market` is always read at `t_eval`,
+    because the whole point is to score the book's own published number against
+    a model restricted to the same vintage.
     """
     if not windows:
         raise ValueError("no windows to score")
@@ -233,7 +323,9 @@ def score_windows(
         span = win.spec.t_close - win.spec.t_open
         for frac in fractions:
             t_eval = win.spec.t_open + frac * span
-            idx = _index_at_or_before(win.timestamps, t_eval)
+            market_idx = _index_at_or_before(win.timestamps, t_eval)
+            as_of = _as_of_for(win, t_eval)
+            idx = _index_at_or_before(win.timestamps, as_of)
             history_ts = win.timestamps[: idx + 1]
             history_px = win.prices[: idx + 1]
             sig = sigma(history_ts, history_px) if callable(sigma) else float(sigma)
@@ -241,9 +333,9 @@ def score_windows(
             p_model = prob_up(
                 win.spec,
                 spot=spot,
-                now=t_eval,
+                now=as_of,
                 sigma=sig,
-                realized_avg_price=_realized_twap(win, t_eval),
+                realized_avg_price=_realized_twap(win, as_of),
             )
             points.append(
                 ScoredPoint(
@@ -253,8 +345,9 @@ def score_windows(
                     spot=spot,
                     sigma=float(sig),
                     p_model=p_model,
-                    p_market=float(win.market_mid[idx]),
+                    p_market=float(win.market_mid[market_idx]),
                     outcome=win.outcome,
+                    as_of=as_of,
                 )
             )
     return points
@@ -308,6 +401,113 @@ def reliability_curve(p: np.ndarray, y: np.ndarray, n_bins: int = 10) -> Reliabi
     return ReliabilityCurve(edges, counts, mean_pred, observed)
 
 
+@dataclass(frozen=True)
+class PairedDiff:
+    """Two forecasters scored on the same points, differenced and bootstrapped.
+
+    `diff` is `brier_benchmark - brier_competitor`, so positive means the
+    competitor is the better forecaster -- the same orientation as
+    `Verdict.brier_diff`, deliberately, so the two can be read side by side.
+    """
+
+    label: str
+    brier_benchmark: float
+    brier_competitor: float
+    diff: float
+    ci_low: float
+    ci_high: float
+    p_above_zero: float
+    """Share of bootstrap resamples in which `diff >= 0`."""
+    n_windows: int
+    n_points: int
+
+
+def cluster_bootstrap(
+    values: np.ndarray,
+    window_index: np.ndarray,
+    n_boot: int = 2000,
+    seed: int = 0,
+    confidence: float = 0.95,
+) -> tuple[float, float, float, float]:
+    """Mean of `values` with a CI from resampling whole windows.
+
+    Returns `(point_estimate, ci_low, ci_high, share_of_draws_at_or_above_zero)`.
+
+    `values` is one number per scored point whose *mean* is the statistic of
+    interest -- a Brier difference, a calibration gap, anything additive.
+    Resampling is over windows rather than points because points inside one
+    window share a price path and an outcome; resampling points independently
+    shrinks the interval by roughly sqrt(points per window) and manufactures
+    significance out of nothing.
+
+    The trailing share is reported because "the interval excludes zero" is a
+    cliff, and a result sitting just off that cliff should not read the same as
+    one a long way from it.
+    """
+    values = np.asarray(values, dtype=float)
+    window_index = np.asarray(window_index)
+    if values.size == 0:
+        raise ValueError("no values to bootstrap")
+    if values.shape != window_index.shape:
+        raise ValueError(
+            f"values and window_index must align; got {values.shape} and {window_index.shape}"
+        )
+    if n_boot < 1:
+        raise ValueError(f"n_boot must be >= 1, got {n_boot}")
+    if not 0.0 < confidence < 1.0:
+        raise ValueError(f"confidence must be in (0, 1), got {confidence}")
+
+    members = [np.flatnonzero(window_index == u) for u in np.unique(window_index)]
+    rng = np.random.default_rng(seed)
+    draws = np.empty(n_boot)
+    for b in range(n_boot):
+        picks = rng.integers(0, len(members), size=len(members))
+        sel = np.concatenate([members[j] for j in picks])
+        draws[b] = float(np.mean(values[sel]))
+
+    alpha = (1.0 - confidence) / 2.0
+    ci_low, ci_high = (float(v) for v in np.quantile(draws, [alpha, 1.0 - alpha]))
+    return float(np.mean(values)), ci_low, ci_high, float(np.mean(draws >= 0.0))
+
+
+def paired_brier_diff(
+    p_benchmark: np.ndarray,
+    p_competitor: np.ndarray,
+    y: np.ndarray,
+    window_index: np.ndarray,
+    label: str = "",
+    n_boot: int = 2000,
+    seed: int = 0,
+    confidence: float = 0.95,
+) -> PairedDiff:
+    """Brier difference between two forecasts of the same points.
+
+    Exists so that comparisons other than model-versus-market -- most
+    importantly the same forecaster against itself at two information vintages,
+    which is how the freshness-only baseline is measured -- get the identical
+    clustered bootstrap rather than a hand-rolled one.
+    """
+    pb = np.asarray(p_benchmark, dtype=float)
+    pc = np.asarray(p_competitor, dtype=float)
+    ya = np.asarray(y, dtype=float)
+    err_b = (pb - ya) ** 2
+    err_c = (pc - ya) ** 2
+    diff, lo, hi, p_above = cluster_bootstrap(
+        err_b - err_c, window_index, n_boot=n_boot, seed=seed, confidence=confidence
+    )
+    return PairedDiff(
+        label=label,
+        brier_benchmark=float(np.mean(err_b)),
+        brier_competitor=float(np.mean(err_c)),
+        diff=diff,
+        ci_low=lo,
+        ci_high=hi,
+        p_above_zero=p_above,
+        n_windows=int(np.unique(window_index).size),
+        n_points=int(ya.size),
+    )
+
+
 def compare(
     points: Sequence[ScoredPoint],
     n_boot: int = 2000,
@@ -339,19 +539,12 @@ def compare(
     # Cluster the bootstrap by window: points inside one window share a price
     # path and an outcome, so they are not independent draws.
     unique_windows = np.unique(win_idx)
-    members = [np.flatnonzero(win_idx == u) for u in unique_windows]
     err_model = (p_model - y) ** 2
     err_market = (p_market - y) ** 2
 
-    rng = np.random.default_rng(seed)
-    diffs = np.empty(n_boot)
-    for b in range(n_boot):
-        picks = rng.integers(0, len(members), size=len(members))
-        sel = np.concatenate([members[j] for j in picks])
-        diffs[b] = float(np.mean(err_market[sel]) - np.mean(err_model[sel]))
-
-    alpha = (1.0 - confidence) / 2.0
-    ci_low, ci_high = (float(v) for v in np.quantile(diffs, [alpha, 1.0 - alpha]))
+    _, ci_low, ci_high, p_above = cluster_bootstrap(
+        err_market - err_model, win_idx, n_boot=n_boot, seed=seed, confidence=confidence
+    )
 
     by_fraction: dict[float, tuple[float, float]] = {}
     for frac in sorted({pt.fraction for pt in points}):
@@ -374,4 +567,6 @@ def compare(
         n_windows=len(unique_windows),
         n_points=len(points),
         by_fraction=by_fraction,
+        p_above_zero=p_above,
+        mean_staleness=float(np.mean([pt.staleness for pt in points])),
     )
