@@ -38,6 +38,16 @@ pip install -r requirements.txt
 python3 -m recorder.main
 ```
 
+Everything outside `recorder/` — `model/`, `analysis/`, `backfill/` and the
+tests — additionally needs `pip install -r requirements-model.txt` (numpy,
+scipy, pandas, pyarrow, pytest). The split is deliberate: the recorder stays
+runnable on the standard library plus `websockets`, so the one process whose
+input cannot be re-fetched has the fewest things that can break it.
+
+Run it under systemd rather than by hand — see [Keeping it
+running](#keeping-it-running). Doing it by hand cost about 15 hours of
+unrecoverable capture in the first two days.
+
 It runs three independent, self-restarting streams:
 
 | Stream | Source | What it captures |
@@ -85,11 +95,71 @@ Throughput is roughly **5.6 GB/day** compressed across four series.
 ```
 
 A stream that goes quiet past its threshold is flagged `stale` and logged.
+Health is also asserted per *series*, not only per stream: all four series
+share one Gamma sink, so one of them going dark writes no record, moves no
+counter, and would otherwise leave every stream reporting healthy while its
+order-book subscription drains to nothing. `series_without_windows` names any
+configured series with no live window, and its presence makes the snapshot
+unhealthy.
+
+`data/status.json` only ever describes the present moment, and the process log
+is rotated and untracked, so a finished outage leaves no evidence in either.
+Recovered outages are therefore appended to `data/gaps.jsonl` — one line per
+stream recovery, with the measured duration — and fsynced.
+
+### Measuring what is missing
+
+```bash
+python3 -m recorder.archive data/raw   # are the files that exist readable
+python3 -m recorder.gaps data/raw      # what is not there at all
+```
+
+These answer different questions and the first cannot reach the second. The
+sink creates a file only when it has a message to write, so an outage covering
+a whole hour leaves **no file**, and a check that iterates the files it can find
+is structurally unable to report a hole with no filename. `recorder.gaps` walks
+`rx_ns` across every file in receive order and reports missing hour-stamps,
+every inter-record gap longer than the stream's staleness threshold, and a
+coverage percentage per stream.
+
+Measured on the archive as of 2026-08-09T19Z, across 41.4 hours: **54.6%
+coverage**, 16 hours with no file at all, in two blocks (11.55 h and 6.87 h)
+during which all three streams stopped together while the process itself stayed
+alive — the signature of a host suspend, not a crash. The remaining rtds gaps
+are 30–40 s watchdog reconnects.
 
 ### Configuration
 
 Series, lookahead depth, and paths live in [recorder/config.py](recorder/config.py).
-`RECORDER_DATA_DIR` and `RECORDER_STATUS_PATH` override the defaults.
+`RECORDER_DATA_DIR`, `RECORDER_STATUS_PATH` and `RECORDER_GAPS_PATH` override
+the defaults.
+
+### Keeping it running
+
+A hand-started process dies with the terminal that started it, and the archive
+above is what that costs. [deploy/polymarket-recorder.service](deploy/polymarket-recorder.service)
+is the unit actually in use:
+
+```bash
+cp deploy/polymarket-recorder.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now polymarket-recorder.service
+loginctl enable-linger $USER      # required, see below
+```
+
+Two details that are load-bearing rather than boilerplate:
+
+- **`loginctl enable-linger`** — without it the user manager is torn down at
+  logout and the recorder dies with it, which is the same failure as running it
+  by hand, only quieter.
+- **The unit uses an absolute interpreter path.** systemd does not inherit the
+  login shell's `PATH`, so `env python3` resolves to the system Python, which
+  has no `websockets` and fails on import. Change the path in the unit to
+  whichever interpreter has the dependency installed.
+
+`Restart=always` with `StartLimitIntervalSec=0` retries forever instead of
+parking in `failed` after a burst — a night spent in `failed` is exactly the
+outage the unit exists to prevent.
 
 ## Field notes
 

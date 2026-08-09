@@ -1,0 +1,21 @@
+# Everything except the recorder.
+#
+# Kept out of requirements.txt on purpose: the recorder is the only thing that
+# stands between us and permanently unrecoverable market data, and it stays
+# installable and runnable on the standard library plus `websockets` so there
+# is as little as possible that can break it. Nothing here is imported by
+# recorder/.
+#
+#     pip install -r requirements-model.txt
+#
+# Required today -- model/, analysis/ and tests/ import these unconditionally
+# and do not run without them:
+numpy>=1.26
+pytest>=8.0
+
+# Phase 1 normalisation and storage. Named in requirements.txt as coming; put
+# here so `pip install -r` gives a working environment in one step rather than
+# failing on the first import of a package nobody was told to install.
+scipy>=1.11
+pandas>=2.1
+pyarrow>=15.0

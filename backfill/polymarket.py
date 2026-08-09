@@ -182,32 +182,67 @@ def _day_key(epoch: int | float) -> str:
     return datetime.fromtimestamp(epoch, UTC).strftime("%Y%m%d")
 
 
-def read_windows(path: Path) -> tuple[list[dict], int]:
-    """Decode a window file, stopping at the first byte that does not decode.
+GZIP_MAGIC = b"\x1f\x8b"
 
-    Returns the records and the offset of the last clean record boundary. Each
-    record is written as its own gzip member, so an interrupted write damages
-    only the tail: the second return value is how much of the file is known
-    good, which is what lets a resumed run truncate rather than append behind
-    the damage.
+
+def _decode_member(blob: bytes, offset: int) -> tuple[dict, int] | None:
+    """Decode the one gzip member starting at `offset`, or None if it will not."""
+    decompressor = zlib.decompressobj(31)  # 31 = gzip wrapper, one member
+    try:
+        plain = decompressor.decompress(blob[offset:]) + decompressor.flush()
+    except zlib.error:
+        return None
+    if not decompressor.eof:
+        return None  # member truncated by an interrupted write
+    try:
+        return json.loads(plain), len(blob) - len(decompressor.unused_data)
+    except json.JSONDecodeError:
+        return None
+
+
+def read_windows(path: Path) -> tuple[list[dict], int, int]:
+    """Decode a window file, resynchronising past damage instead of stopping.
+
+    Returns `(records, clean_end, damaged_bytes)`:
+
+    * `records` — every record that decodes, including any *after* a bad one
+    * `clean_end` — end of the last member reached without resynchronising,
+      i.e. how much of the file is contiguous and known good
+    * `damaged_bytes` — bytes skipped to get past damage
+
+    Each record is its own gzip member, which is what makes recovery possible:
+    one corrupt member costs one window rather than the rest of the file.
+    Stopping at the first bad byte and truncating there discarded every later
+    member too, including the ones that decode perfectly — an odd way to treat
+    data whose only virtue is that it still exists. Member boundaries are found
+    by scanning for the gzip magic; a false positive inside compressed bytes
+    simply fails to decode and the scan moves on.
     """
     blob = path.read_bytes()
     records: list[dict] = []
     offset = 0
+    clean_end = 0
+    damaged = 0
+    resynced = False
     while offset < len(blob):
-        decompressor = zlib.decompressobj(31)  # 31 = gzip wrapper, one member
-        try:
-            plain = decompressor.decompress(blob[offset:]) + decompressor.flush()
-        except zlib.error:
+        decoded = _decode_member(blob, offset)
+        if decoded is not None:
+            record, offset = decoded
+            records.append(record)
+            if not resynced:
+                clean_end = offset
+            continue
+        # Damage. Find the next member that actually decodes; if there is none,
+        # the remainder is a torn tail from an interrupted write.
+        nxt = blob.find(GZIP_MAGIC, offset + 1)
+        while nxt != -1 and _decode_member(blob, nxt) is None:
+            nxt = blob.find(GZIP_MAGIC, nxt + 1)
+        if nxt == -1:
             break
-        if not decompressor.eof:
-            break  # member truncated by an interrupted write
-        try:
-            records.append(json.loads(plain))
-        except json.JSONDecodeError:
-            break
-        offset = len(blob) - len(decompressor.unused_data)
-    return records, offset
+        damaged += nxt - offset
+        offset = nxt
+        resynced = True
+    return records, clean_end, damaged
 
 
 class WindowStore:
@@ -236,14 +271,28 @@ class WindowStore:
             path = self.path_for(day)
             slugs: set[str] = set()
             if path.exists():
-                records, good = read_windows(path)
+                records, clean_end, damaged = read_windows(path)
                 size = path.stat().st_size
-                if good < size:
-                    # Everything after a torn member is unreadable anyway;
-                    # appending behind it would bury the new records too.
-                    log.warning("%s: dropping %d unreadable trailing bytes", path.name, size - good)
+                if damaged:
+                    # Damage with good members behind it. Truncating would
+                    # destroy those to tidy up the one that is already lost,
+                    # so the file is left exactly as it is and the reader
+                    # resynchronises past the hole on every pass.
+                    log.error(
+                        "%s: %d unreadable bytes mid-file; %d records recovered past them "
+                        "and the file is left intact",
+                        path.name,
+                        damaged,
+                        len(records),
+                    )
+                elif clean_end < size:
+                    # Pure torn tail: nothing readable follows, so trimming it
+                    # costs nothing and keeps the next append clean.
+                    log.warning(
+                        "%s: dropping %d unreadable trailing bytes", path.name, size - clean_end
+                    )
                     with open(path, "r+b") as fh:
-                        fh.truncate(good)
+                        fh.truncate(clean_end)
                 slugs = {r["event_slug"] for r in records if r.get("event_slug")}
             self._known[day] = slugs
             return slugs
@@ -324,7 +373,13 @@ def parse_event(series: recorder_config.Series, event: dict) -> dict | None:
     if not end_raw:
         log.warning("%s: %s has no endDate", series.slug, slug)
         return None
-    window_end = int(datetime.fromisoformat(end_raw.replace("Z", "+00:00")).timestamp())
+    try:
+        window_end = int(datetime.fromisoformat(str(end_raw).replace("Z", "+00:00")).timestamp())
+    except (ValueError, TypeError, OverflowError, OSError):
+        # One malformed endDate used to escape as a ValueError past main()'s
+        # BackfillError handler and take every remaining series' run with it.
+        log.warning("%s: unparseable endDate %r on %s", series.slug, end_raw, slug)
+        return None
 
     # The epoch in the slug is the window open. `startDate` is row-creation
     # time, ~24h earlier, and using it would put every fetch range in the wrong
@@ -345,6 +400,18 @@ def parse_event(series: recorder_config.Series, event: dict) -> dict | None:
     # neither leaves the winner null; the summary counts those separately so an
     # unresolved window cannot masquerade as a settled one.
     winning_index = next((i for i, p in enumerate(prices) if str(p).strip() == "1"), None)
+    # `outcomes` and `outcomePrices` are separate JSON-encoded strings, so
+    # nothing guarantees they are the same length -- the token lookup below
+    # already bounds-checks; this one did not, and an IndexError from it would
+    # have escaped the same way a bad endDate did.
+    if winning_index is not None and winning_index >= len(outcomes):
+        log.warning(
+            "%s: winning index %d outside %d outcome(s) on %s",
+            series.slug,
+            winning_index,
+            len(outcomes),
+            slug,
+        )
 
     return {
         "series": series.slug,
@@ -361,7 +428,11 @@ def parse_event(series: recorder_config.Series, event: dict) -> dict | None:
         "outcomes": [str(o) for o in outcomes],
         "outcome_prices": [str(p) for p in prices],
         "winning_index": winning_index,
-        "winning_outcome": outcomes[winning_index] if winning_index is not None else None,
+        "winning_outcome": (
+            outcomes[winning_index]
+            if winning_index is not None and winning_index < len(outcomes)
+            else None
+        ),
         "winning_token_id": (
             str(tokens[winning_index])
             if winning_index is not None and winning_index < len(tokens)
@@ -521,6 +592,15 @@ class Tally:
     failed: int = 0
     unresolved: int = 0
     empty_prices: int = 0
+    # Windows that traded but returned no price history at all. A wrong
+    # token_id yields a well-formed empty `/prices-history`, indistinguishable
+    # from a genuinely untraded market -- except that a market with prints on
+    # the tape and no midpoints anywhere is not thin, it is mismapped. Counted
+    # separately because the stored file is also the skip list: once a window
+    # is written it is never retried, so an empty answer accepted here is
+    # accepted permanently. Flagged, not failed: the evidence is strong, not
+    # conclusive.
+    suspect_token_map: int = 0
     price_points: int = 0
     trades: int = 0
     errors: list[str] = field(default_factory=list)
@@ -543,7 +623,16 @@ def backfill_series(
     store = WindowStore(root, series.slug)
 
     events = enumerate_events(series, start, end)
-    rows = [r for r in (parse_event(series, e) for e in events) if r is not None]
+    rows = []
+    for event in events:
+        try:
+            row = parse_event(series, event)
+        except Exception as exc:  # noqa: BLE001 - one bad event, not one dead run
+            log.warning("%s: unparseable event %s: %s", series.slug, event.get("slug"), exc)
+            tally.note_failure(str(event.get("slug") or "<no slug>"), exc)
+            continue
+        if row is not None:
+            rows.append(row)
     rows.sort(key=lambda r: r["window_end"])
     tally.found = len(rows)
     log.info("%s: %d settled windows in range", series.slug, len(rows))
@@ -580,6 +669,13 @@ def backfill_series(
                 tally.trades += record["trade_count"]
                 if points == 0:
                     tally.empty_prices += 1
+                    if record["trade_count"] > 0:
+                        tally.suspect_token_map += 1
+                        log.warning(
+                            "%s: %d trades but no price history — check the token mapping",
+                            record["event_slug"],
+                            record["trade_count"],
+                        )
                 if record["winning_index"] is None:
                     tally.unresolved += 1
                 if tally.fetched % 50 == 0:
@@ -596,7 +692,8 @@ def backfill_series(
 def _print_summary(results: dict[str, Tally]) -> None:
     header = (
         f"{'series':<24}{'found':>8}{'stored':>8}{'new':>8}"
-        f"{'failed':>8}{'no-price':>10}{'unresolved':>12}{'points':>9}{'trades':>10}"
+        f"{'failed':>8}{'no-price':>10}{'suspect':>9}{'unresolved':>12}"
+        f"{'points':>9}{'trades':>10}"
     )
     print(header)
     print("-" * len(header))
@@ -604,19 +701,25 @@ def _print_summary(results: dict[str, Tally]) -> None:
     for slug, t in results.items():
         print(
             f"{slug:<24}{t.found:>8}{t.skipped:>8}{t.fetched:>8}"
-            f"{t.failed:>8}{t.empty_prices:>10}{t.unresolved:>12}"
+            f"{t.failed:>8}{t.empty_prices:>10}{t.suspect_token_map:>9}{t.unresolved:>12}"
             f"{t.price_points:>9}{t.trades:>10}"
         )
         for name in ("found", "skipped", "fetched", "failed", "unresolved",
-                     "empty_prices", "price_points", "trades"):
+                     "empty_prices", "suspect_token_map", "price_points", "trades"):
             setattr(total, name, getattr(total, name) + getattr(t, name))
         total.errors.extend(t.errors)
     print("-" * len(header))
     print(
         f"{'total':<24}{total.found:>8}{total.skipped:>8}{total.fetched:>8}"
-        f"{total.failed:>8}{total.empty_prices:>10}{total.unresolved:>12}"
-        f"{total.price_points:>9}{total.trades:>10}"
+        f"{total.failed:>8}{total.empty_prices:>10}{total.suspect_token_map:>9}"
+        f"{total.unresolved:>12}{total.price_points:>9}{total.trades:>10}"
     )
+    if total.suspect_token_map:
+        print(
+            f"\n{total.suspect_token_map} window(s) traded but returned no price history. "
+            "That is what a wrong token_id looks like; these are already stored and will "
+            "not be retried, so check the mapping before trusting them as thin markets."
+        )
     if total.errors:
         print(f"\nfirst {len(total.errors)} failures (re-run to retry them):")
         for line in total.errors:
@@ -684,6 +787,15 @@ def main(argv: list[str] | None = None) -> int:
             # list. Report it and keep going: one dead series must not cost the
             # others their run.
             log.error("%s: enumeration failed: %s", series.slug, exc)
+            tally = Tally()
+            tally.note_failure(series.slug, exc)
+            results[series.slug] = tally
+        except Exception as exc:  # noqa: BLE001 - same rule, unanticipated cause
+            # Anything not anticipated above lands here for the same reason: a
+            # malformed field in one series' payload is not a reason to abandon
+            # the other three, and the queued series are the ones whose data is
+            # still missing.
+            log.exception("%s: unexpected failure", series.slug)
             tally = Tally()
             tally.note_failure(series.slug, exc)
             results[series.slug] = tally

@@ -3,6 +3,8 @@
 # standing between us and permanently lost market data.
 websockets>=12.0
 
-# Phase 1 (normalisation and modelling) will add pandas/pyarrow/numpy/scipy.
-# They are not listed here: the recorder must stay installable and runnable
-# without them.
+# Normalisation, modelling, analysis and the tests need numpy/scipy/pandas/
+# pyarrow/pytest. They stay out of this file so the recorder remains
+# installable and runnable without them -- but they are not optional for the
+# rest of the repo, so they live in requirements-model.txt rather than in a
+# comment nobody can pip-install.

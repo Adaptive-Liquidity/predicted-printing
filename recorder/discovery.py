@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import urllib.error
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -69,12 +69,20 @@ def _parse_event(series: config.Series, event: dict) -> Window | None:
     end_raw = event.get("endDate")
     if not tokens or not end_raw:
         return None
+    try:
+        end = datetime.fromisoformat(str(end_raw).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        # A malformed endDate used to propagate out of the executor and abort
+        # the whole poll cycle, taking the other series' subscriptions with it.
+        # One unusable event is worth exactly one skipped event.
+        log.warning("%s: unparseable endDate %r on %s", series.slug, end_raw, event.get("slug"))
+        return None
     return Window(
         series_slug=series.slug,
         event_slug=event.get("slug", ""),
         condition_id=market.get("conditionId", ""),
         token_ids=tuple(str(t) for t in tokens),
-        end=datetime.fromisoformat(end_raw.replace("Z", "+00:00")),
+        end=end,
     )
 
 
@@ -109,6 +117,24 @@ def _fetch_series(series: config.Series, sink: JsonlSink) -> list[Window]:
     return windows
 
 
+@dataclass
+class SeriesState:
+    """Per-series poll outcome, tracked separately from the aggregate.
+
+    Four series share one Gamma sink and one staleness clock, so a series that
+    keeps answering with nothing usable writes no record of its own, moves no
+    counter, and leaves the aggregate looking healthy while its subscription
+    quietly drains to zero as the last window expires. On a 5m series that is
+    about ten minutes from fine to blind. The only way to see it is to hold the
+    state per series and check every configured one.
+    """
+
+    last_success: float | None = None
+    last_fetch_ok: float | None = None
+    consecutive_empty: int = 0
+    windows: int = 0
+
+
 class Discovery:
     """Maintains the live set of windows across every configured series."""
 
@@ -117,6 +143,7 @@ class Discovery:
         self.windows: dict[str, Window] = {}
         self.last_success: float | None = None
         self.failures = 0
+        self.series_state: dict[str, SeriesState] = {s.slug: SeriesState() for s in config.SERIES}
         # Set whenever the subscription target changes, so the book stream can
         # reconnect promptly instead of waiting out its poll interval.
         self.changed = asyncio.Event()
@@ -136,34 +163,67 @@ class Discovery:
                 return window
         return None
 
+    def live_windows_by_series(self) -> dict[str, int]:
+        """Live window count for every *configured* series, including zeroes.
+
+        Counting what is present would hide the case that matters; the keys
+        come from config so a series with nothing shows up as 0 rather than
+        being absent from the report.
+        """
+        counts = {s.slug: 0 for s in config.SERIES}
+        for window in self.windows.values():
+            if window.series_slug in counts:
+                counts[window.series_slug] += 1
+        return counts
+
     async def poll_once(self) -> None:
         loop = asyncio.get_running_loop()
         found: dict[str, Window] = {}
+        polled_series: set[str] = set()
+        now = time.time()
         for series in config.SERIES:
+            state = self.series_state.setdefault(series.slug, SeriesState())
             try:
                 # urllib is blocking; keep it off the event loop so a slow
                 # Gamma response cannot stall the websocket readers.
                 windows = await loop.run_in_executor(None, _fetch_series, series, self.sink)
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            except Exception as exc:  # noqa: BLE001 - one series must not end the cycle
                 self.failures += 1
                 log.warning("discovery failed for %s: %s", series.slug, exc)
                 continue
+            # "Polled" means the call came back, not that it came back with
+            # something. A series answering successfully with nothing usable is
+            # a distinct condition and is counted as one.
+            polled_series.add(series.slug)
+            state.last_fetch_ok = now
+            if windows:
+                state.last_success = now
+                state.consecutive_empty = 0
+            else:
+                state.consecutive_empty += 1
+                log.warning(
+                    "%s: Gamma returned no usable window (%d poll(s) in a row); "
+                    "its subscription will drain as the current windows expire",
+                    series.slug,
+                    state.consecutive_empty,
+                )
             for window in windows:
                 found[window.event_slug] = window
 
-        if not found:
+        if not polled_series:
             return
 
         before = set(self.token_ids)
         # Drop expired windows, but only for series we actually re-polled: one
         # series failing should not silently unsubscribe the others.
-        polled_series = {w.series_slug for w in found.values()}
         self.windows = {
             slug: win
             for slug, win in self.windows.items()
             if win.series_slug not in polled_series and win.seconds_remaining > -120
         } | found
         self.last_success = asyncio.get_running_loop().time()
+        for slug, count in self.live_windows_by_series().items():
+            self.series_state.setdefault(slug, SeriesState()).windows = count
         if set(self.token_ids) != before:
             self.changed.set()
 

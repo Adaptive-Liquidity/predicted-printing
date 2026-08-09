@@ -1,0 +1,26 @@
+[Unit]
+# The Chainlink TWAP settlement feed and CLOB order-book depth have no history
+# endpoint, so an hour not captured is an hour lost for good. This unit exists
+# because running the recorder by hand cost ~15 hours of data in the first two
+# days: a detached process still dies with the terminal that started it.
+Description=Polymarket short-duration market recorder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ahpsi/work/predicted-printing
+# Absolute interpreter path, not `env python3`: systemd does not inherit the
+# login shell's PATH, so `env` resolves to the system Python, which lacks the
+# websockets dependency and fails on import.
+ExecStart=/home/ahpsi/miniconda3/bin/python3 -u -m recorder.main
+Restart=always
+# Retry forever rather than giving up after a burst of failures: a night spent
+# parked in "failed" state is exactly the outage this unit is meant to prevent.
+RestartSec=5
+StartLimitIntervalSec=0
+StandardOutput=append:/home/ahpsi/work/predicted-printing/recorder-live.log
+StandardError=append:/home/ahpsi/work/predicted-printing/recorder-live.log
+
+[Install]
+WantedBy=default.target

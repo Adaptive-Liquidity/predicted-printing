@@ -88,6 +88,17 @@ class Settings:
             )
         )
     )
+    # status.json only ever describes now, and the process log is rotated and
+    # untracked, so a finished outage leaves no trace in either. Recovered
+    # outages are appended here and kept.
+    gaps_path: Path = field(
+        default_factory=lambda: Path(
+            os.environ.get(
+                "RECORDER_GAPS_PATH",
+                Path(__file__).resolve().parent.parent / "data" / "gaps.jsonl",
+            )
+        )
+    )
     # Roll a new file every hour so a crash can never corrupt more than the
     # current hour, and so files stay individually loadable.
     rotate_secs: int = 3600
@@ -95,3 +106,4 @@ class Settings:
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir)
         self.status_path = Path(self.status_path)
+        self.gaps_path = Path(self.gaps_path)

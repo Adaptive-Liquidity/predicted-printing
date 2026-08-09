@@ -15,12 +15,47 @@ import logging
 import time
 
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 from . import config
 from .discovery import Discovery
 from .sink import JsonlSink
 
 log = logging.getLogger("recorder.streams")
+
+# `ConnectionClosedError` descends from `WebSocketException`, *not* from the
+# builtin `ConnectionError`, so an isinstance check against the builtin never
+# matches a real venue disconnect. Every close was landing in the generic error
+# tally as a result, and the stall counter only ever saw watchdog-raised
+# stalls. The two are classified separately below, on the actual types.
+SLOW_CONSUMER_CODE = 1013
+
+# Floor for the retry delay after a session that produced no messages, widened
+# per consecutive dud. `_backoff` is reset on every successful connect, so a
+# server that accepts a connection and immediately closes it would otherwise be
+# retried once a second indefinitely.
+UNPRODUCTIVE_BACKOFF_SECS = 5.0
+
+
+class ServerClosed(Exception):
+    """The venue ended the stream cleanly, without us asking it to.
+
+    `websockets`' async iterator treats a clean close as end-of-iteration and
+    returns normally, which is indistinguishable here from an intentional
+    resubscribe teardown -- both just end the read. The reader raises this
+    instead of returning, so an unasked-for close is counted, logged and backed
+    off rather than reconnected in silence.
+    """
+
+
+def close_code(exc: BaseException) -> int | None:
+    """Close code carried by a close exception, if it carries one."""
+    if isinstance(exc, ServerClosed):
+        return exc.args[1] if len(exc.args) > 1 else None
+    if isinstance(exc, ConnectionClosed):
+        close = exc.rcvd or exc.sent
+        return close.code if close is not None else None
+    return None
 
 
 class StreamRecorder:
@@ -40,8 +75,31 @@ class StreamRecorder:
         self.connects = 0
         self.errors = 0
         self.stalls = 0
+        # A venue-initiated close, a subset of which are 1013 "slow consumer":
+        # frames already dropped upstream, so a permanent hole in the archive.
+        self.closes = 0
+        self.slow_consumer = 0
+        # Closed cleanly by the server without us asking. Distinct from
+        # `resubscribes`, which is a teardown we chose.
+        self.clean_closes = 0
+        self.resubscribes = 0
         self._backoff = config.BACKOFF_START
         self._connected_at = time.time()
+        self._messages_at_connect = 0
+        self._unproductive_streak = 0
+
+    def counters(self) -> dict[str, int]:
+        """Everything the health snapshot reports for this stream."""
+        return {
+            "messages": self.messages,
+            "connects": self.connects,
+            "errors": self.errors,
+            "stalls": self.stalls,
+            "closes": self.closes,
+            "slow_consumer": self.slow_consumer,
+            "clean_closes": self.clean_closes,
+            "resubscribes": self.resubscribes,
+        }
 
     async def subscribe_frame(self) -> str | None:
         """Frame to send on connect, or None to skip this connection attempt."""
@@ -98,6 +156,10 @@ class StreamRecorder:
                     self.record(item)
             else:
                 self.record(payload)
+        # Reaching here means the iterator ended, which it only does on a clean
+        # close from the far end; a teardown we initiated cancels this task
+        # instead. See ServerClosed.
+        raise ServerClosed(f"{self.name} closed cleanly by server", ws.close_code)
 
     async def _session(self) -> None:
         frame = await self.subscribe_frame()
@@ -116,13 +178,15 @@ class StreamRecorder:
             self.connects += 1
             self._backoff = config.BACKOFF_START
             self._connected_at = time.time()
+            self._messages_at_connect = self.messages
             await ws.send(frame)
             log.info("%s connected", self.name)
+            resubscribe = asyncio.create_task(self.should_reconnect())
             tasks = [
                 asyncio.create_task(self._read(ws)),
                 asyncio.create_task(self._heartbeat(ws)),
                 asyncio.create_task(self._watchdog()),
-                asyncio.create_task(self.should_reconnect()),
+                resubscribe,
             ]
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -130,6 +194,8 @@ class StreamRecorder:
                     # Surface transport errors to the retry loop; a clean
                     # should_reconnect() win falls through silently.
                     task.result()
+                if resubscribe in done:
+                    self.resubscribes += 1
             finally:
                 for task in tasks:
                     task.cancel()
@@ -142,12 +208,46 @@ class StreamRecorder:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.errors += 1
-                if isinstance(exc, ConnectionError):
-                    self.stalls += 1
-                log.warning("%s disconnected (%s); retry in %.0fs", self.name, exc, self._backoff)
-                await asyncio.sleep(self._backoff)
+                delay = self._classify(exc)
+                await asyncio.sleep(delay)
                 self._backoff = min(self._backoff * 2, config.BACKOFF_MAX)
+
+    def _classify(self, exc: Exception) -> float:
+        """Count what just went wrong, log it, and return the retry delay."""
+        self.errors += 1
+        code = close_code(exc)
+        if isinstance(exc, ServerClosed):
+            self.clean_closes += 1
+        elif isinstance(exc, ConnectionClosed):
+            self.closes += 1
+            if code == SLOW_CONSUMER_CODE:
+                # Not a hiccup: the venue discarded frames addressed to us
+                # before closing, so those messages are already lost.
+                self.slow_consumer += 1
+        elif isinstance(exc, ConnectionError):
+            # Only the watchdog raises the builtin here; see _watchdog.
+            self.stalls += 1
+
+        # A session that delivered nothing is either a server refusing to serve
+        # or a subscription that is not producing. Retrying it at BACKOFF_START
+        # is a reconnect storm, so consecutive duds widen a floor under the
+        # normal backoff. One message is enough to clear it.
+        if self.messages > self._messages_at_connect:
+            self._unproductive_streak = 0
+        else:
+            self._unproductive_streak += 1
+        floor = min(
+            UNPRODUCTIVE_BACKOFF_SECS * self._unproductive_streak, config.BACKOFF_MAX
+        )
+        delay = max(self._backoff, floor)
+        log.warning(
+            "%s disconnected (%s%s); retry in %.0fs",
+            self.name,
+            exc,
+            f", close code {code}" if code is not None else "",
+            delay,
+        )
+        return delay
 
 
 class RtdsRecorder(StreamRecorder):

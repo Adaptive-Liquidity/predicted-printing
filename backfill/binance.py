@@ -474,8 +474,17 @@ def price_at(symbol: str, epoch: float, *, max_staleness_secs: float = 60.0) -> 
     """
     target_ms = _to_ms(epoch, "epoch")
     day = datetime.fromtimestamp(target_ms / 1000, UTC).date()
+    absent: list[str] = []
     for candidate in (day, day - timedelta(days=1)):
-        times, prices = _day_arrays(symbol, candidate.isoformat())
+        try:
+            times, prices = _day_arrays(symbol, candidate.isoformat())
+        except MissingDay as exc:
+            # The previous-day fallback exists for windows opening at UTC
+            # midnight -- precisely when the target day is the one most likely
+            # not to be downloaded. Letting the first candidate raise meant the
+            # fallback could never run in the case it was written for.
+            absent.append(str(exc))
+            continue
         if np is not None:
             idx = int(np.searchsorted(times, target_ms, "right")) - 1
         else:
@@ -489,7 +498,8 @@ def price_at(symbol: str, epoch: float, *, max_staleness_secs: float = 60.0) -> 
                 f"(limit {max_staleness_secs}s)"
             )
         return float(prices[idx][3] if np is None else prices[idx, 3])
-    raise MissingDay(f"no {symbol} klines at or before epoch {epoch}")
+    detail = f" ({'; '.join(absent)})" if absent else ""
+    raise MissingDay(f"no {symbol} klines at or before epoch {epoch}{detail}")
 
 
 # --------------------------------------------------------------------------
